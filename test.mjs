@@ -1,0 +1,226 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import { createWsBridge } from "./ws-bridge.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..", "..");
+const serverPath = path.join(__dirname, "server.mjs");
+
+function startMcpClient() {
+  const proc = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, EMD_MCP_NO_BRIDGE: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rl = readline.createInterface({ input: proc.stdout });
+  const pending = new Map();
+  let nextId = 1;
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    if (msg.id != null && pending.has(msg.id)) {
+      const { resolve } = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+
+  function request(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP request timed out: ${method}`));
+      }, 5000);
+      pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+      });
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+
+  function notify(method, params) {
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  }
+
+  async function close() {
+    rl.close();
+    proc.stdin.end();
+    await new Promise((resolve) => proc.once("exit", resolve));
+  }
+
+  return { request, notify, close };
+}
+
+test("MCP stdio server initialize, tools/list, and offline board reports", async () => {
+  const client = startMcpClient();
+  try {
+    const init = await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    });
+    assert.equal(init.result.serverInfo.name, "emd-mcp");
+    client.notify("notifications/initialized", {});
+
+    const listed = await client.request("tools/list", {});
+    const toolNames = listed.result.tools.map((t) => t.name);
+    for (const expected of [
+      "get_ast",
+      "get_board_html",
+      "list_workflows",
+      "list_slices",
+      "list_users",
+      "list_services",
+      "list_cards",
+      "list_joins",
+      "get_property_flow",
+      "get_view_prefs",
+      "get_hover_lock",
+      "export_ast",
+      "set_view_prefs",
+      "set_hover_lock",
+      "focus_locked_instance",
+      "open_rmo_replayer",
+      "seek_rmo_replayer",
+      "scroll_connector_end",
+      "compile_emd",
+    ]) {
+      assert.ok(toolNames.includes(expected), `Missing tool: ${expected}`);
+    }
+
+    const ch01Path = path.join(repoRoot, "projects", "illustrations", "chapter01.emd.html");
+    const wflRes = await client.request("tools/call", {
+      name: "list_workflows",
+      arguments: { filePath: ch01Path },
+    });
+    const wfls = JSON.parse(wflRes.result.content[0].text);
+    assert.equal(wfls.length, 1);
+    assert.equal(wfls[0].goal, "Finish a todo");
+
+    const joinsRes = await client.request("tools/call", {
+      name: "list_joins",
+      arguments: { filePath: ch01Path },
+    });
+    const joins = JSON.parse(joinsRes.result.content[0].text);
+    assert.equal(joins.length, 5);
+
+    const flowRes = await client.request("tools/call", {
+      name: "get_property_flow",
+      arguments: { filePath: ch01Path, prop: "todoId" },
+    });
+    const flow = JSON.parse(flowRes.result.content[0].text);
+    assert.ok(flow.nodes.length >= 4);
+    assert.ok(flow.edges.length >= 3);
+
+    const unconfPath = path.join(
+      repoRoot,
+      "projects",
+      "unconference-organizer",
+      "unconference-organizer.emd.html"
+    );
+    const slicesRes = await client.request("tools/call", {
+      name: "list_slices",
+      arguments: { filePath: unconfPath },
+    });
+    const slices = JSON.parse(slicesRes.result.content[0].text);
+    assert.equal(slices.length, 53);
+
+    const astRes = await client.request("tools/call", {
+      name: "get_ast",
+      arguments: { filePath: unconfPath },
+    });
+    assert.match(astRes.result.content[0].text, /# EMD: Unconference organizer/);
+
+    const compileRes = await client.request("tools/call", {
+      name: "compile_emd",
+      arguments: {
+        emdPath: path.join(repoRoot, "projects", "illustrations", "EMD.md"),
+      },
+    });
+    assert.match(compileRes.result.content[0].text, /<main class="emd" style="--slices: 5"/);
+  } finally {
+    await client.close();
+  }
+});
+
+test("WS bridge dispatches live board RPC actions and reports end-to-end", async () => {
+  const bridge = createWsBridge({ port: 0 });
+  const { host, port } = await bridge.start();
+  let ws;
+  try {
+    ws = new WebSocket(`ws://${host}:${port}/ws`);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+
+    ws.send(JSON.stringify({ type: "hello", title: "Live Test Board", url: "http://local/test" }));
+
+    let prefs = { scale: 1, fade: 0.2, tile: 16 };
+    let lock = null;
+    let replay = { open: false, cardId: null, step: -1, total: 0 };
+
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      let result = null;
+      if (msg.method === "set_view_prefs") {
+        prefs = { ...prefs, ...msg.params };
+        result = prefs;
+      } else if (msg.method === "get_view_prefs") {
+        result = prefs;
+      } else if (msg.method === "set_hover_lock") {
+        lock = msg.params.clear
+          ? null
+          : { locked: true, label: msg.params.cardId, index: 0, count: 2 };
+        result = lock;
+      } else if (msg.method === "get_hover_lock") {
+        result = lock;
+      } else if (msg.method === "focus_locked_instance") {
+        if (lock) lock.index = (lock.index + (msg.params.dir || 1) + lock.count) % lock.count;
+        result = lock;
+      } else if (msg.method === "open_rmo_replayer") {
+        replay = { open: true, cardId: msg.params.cardId, step: 0, total: 5 };
+        result = replay;
+      } else if (msg.method === "seek_rmo_replayer") {
+        replay = { ...replay, step: msg.params.step };
+        result = replay;
+      } else if (msg.method === "scroll_connector_end") {
+        result = { scrolled: true, cardId: msg.params.cardId };
+      }
+      ws.send(JSON.stringify({ id: msg.id, result }));
+    });
+
+    // Wait briefly for hello to register
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(bridge.clientCount(), 1);
+
+    const updated = await bridge.call("set_view_prefs", { scale: 1.5, tile: 12 });
+    assert.equal(updated.scale, 1.5);
+    assert.equal((await bridge.call("get_view_prefs")).tile, 12);
+
+    const locked = await bridge.call("set_hover_lock", { cardId: "rmo-open-todos" });
+    assert.equal(locked.locked, true);
+    assert.equal((await bridge.call("focus_locked_instance", { dir: 1 })).index, 1);
+    assert.equal(await bridge.call("set_hover_lock", { clear: true }), null);
+
+    const rep = await bridge.call("open_rmo_replayer", { cardId: "rmo-agenda" });
+    assert.equal(rep.open, true);
+    assert.equal((await bridge.call("seek_rmo_replayer", { step: 3 })).step, 3);
+
+    const scr = await bridge.call("scroll_connector_end", { cardId: "evt-1" });
+    assert.equal(scr.scrolled, true);
+  } finally {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+    await bridge.close();
+  }
+});
