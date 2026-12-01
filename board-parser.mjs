@@ -2,6 +2,19 @@
  * Zero-dependency HTML parser & offline inspector for .emd / .emd.html files.
  * Mirrors diagram/ast.js and diagram/connectors.js property-flow semantics.
  */
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __bpDir = path.dirname(fileURLToPath(import.meta.url));
+const bpRequire = createRequire(import.meta.url);
+let cachedBuilder = null;
+function getBuilder() {
+  if (!cachedBuilder) {
+    cachedBuilder = bpRequire(path.resolve(__bpDir, "..", "..", "diagram", "builder.js"));
+  }
+  return cachedBuilder;
+}
 
 const VOID_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -262,16 +275,51 @@ function parseMapNote(text) {
 }
 
 function extractMainHtml(rawHtml) {
-  const m = String(rawHtml || "").match(/<main\b[^>]*class=["'][^"']*\bemd\b[^"']*["'][^>]*>[\s\S]*?<\/main>/i);
-  return m ? m[0] : String(rawHtml || "").trim();
+  const src = String(rawHtml || "");
+  const m = src.match(/<main\b[^>]*class=["'][^"']*\bemd\b[^"']*["'][^>]*>[\s\S]*?<\/main>/i);
+  if (m) {
+    const isZero = /--slices\s*:\s*0\b/.test(m[0]);
+    const evM = src.match(/<script\b[^>]*id=["']emd-events["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (isZero && evM && evM[1].trim()) {
+      try {
+        const parsed = JSON.parse(evM[1].replace(/<\\\/script>/gi, "</script>"));
+        const events = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.events) ? parsed.events : null;
+        if (events && events.length) {
+          const b = getBuilder();
+          return b.renderStateToBoardHtml(b.projectEvents(events));
+        }
+      } catch (_) {}
+    }
+    return m[0];
+  }
+  return src.trim();
 }
 
 export function analyzeHtml(html) {
   const tree = parseHtmlTree(html);
   const titleEl = findFirst(tree, (n) => n.tag === "title");
-  const root = findFirst(tree, (n) => n.tag === "main" && hasClass(n, "emd"));
+  let root = findFirst(tree, (n) => n.tag === "main" && hasClass(n, "emd"));
   if (!root) {
     throw new Error("No <main class=\"emd\"> element found.");
+  }
+  const styleRaw = root.attrs.style || "";
+  const isZero = /--slices\s*:\s*0\b/.test(styleRaw);
+  const evScript = findFirst(tree, (n) => n.tag === "script" && n.attrs.id === "emd-events");
+  if (isZero && evScript) {
+    const rawJson = textOf(evScript).trim();
+    if (rawJson) {
+      try {
+        const parsed = JSON.parse(rawJson.replace(/<\\\/script>/gi, "</script>"));
+        const events = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.events) ? parsed.events : null;
+        if (events && events.length) {
+          const b = getBuilder();
+          const projectedHtml = b.renderStateToBoardHtml(b.projectEvents(events));
+          const pTree = parseHtmlTree(projectedHtml);
+          const pRoot = findFirst(pTree, (n) => n.tag === "main" && hasClass(n, "emd"));
+          if (pRoot) root = pRoot;
+        }
+      } catch (_) {}
+    }
   }
   const board = findFirst(root, (n) => hasClass(n, "board")) || root;
 
