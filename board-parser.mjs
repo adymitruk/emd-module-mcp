@@ -1,0 +1,1077 @@
+/**
+ * Zero-dependency HTML parser & offline inspector for .emd / .emd.html files.
+ * Mirrors diagram/ast.js and diagram/connectors.js property-flow semantics.
+ */
+
+const VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+
+const RAW_TEXT_TAGS = new Set(["script", "style"]);
+
+function decodeEntities(str) {
+  return String(str || "").replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (m, ent) => {
+    if (ent === "amp") return "&";
+    if (ent === "lt") return "<";
+    if (ent === "gt") return ">";
+    if (ent === "quot") return '"';
+    if (ent === "apos" || ent === "#39") return "'";
+    if (ent === "nbsp") return " ";
+    if (ent.startsWith("#x") || ent.startsWith("#X")) {
+      const cp = parseInt(ent.slice(2), 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    if (ent.startsWith("#")) {
+      const cp = parseInt(ent.slice(1), 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    return m;
+  });
+}
+
+function parseAttrs(raw) {
+  const attrs = {};
+  const re = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const name = m[1].toLowerCase();
+    const val = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    attrs[name] = decodeEntities(val);
+  }
+  return attrs;
+}
+
+export function parseHtmlTree(html) {
+  const src = String(html || "");
+  const root = { tag: "#document", attrs: {}, children: [], parent: null };
+  const stack = [root];
+  let i = 0;
+
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) {
+      const txt = src.slice(i);
+      if (txt) stack[stack.length - 1].children.push({ text: decodeEntities(txt), parent: stack[stack.length - 1] });
+      break;
+    }
+    if (lt > i) {
+      const txt = src.slice(i, lt);
+      stack[stack.length - 1].children.push({ text: decodeEntities(txt), parent: stack[stack.length - 1] });
+    }
+    if (src.startsWith("<!--", lt)) {
+      const end = src.indexOf("-->", lt + 4);
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith("<!", lt) || src.startsWith("<?", lt)) {
+      const end = src.indexOf(">", lt + 2);
+      i = end < 0 ? src.length : end + 1;
+      continue;
+    }
+    const gt = src.indexOf(">", lt + 1);
+    if (gt < 0) break;
+
+    const rawTag = src.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!rawTag) continue;
+
+    if (rawTag.startsWith("/")) {
+      const closeTag = rawTag.slice(1).trim().toLowerCase();
+      for (let k = stack.length - 1; k >= 1; k--) {
+        if (stack[k].tag === closeTag) {
+          stack.length = k;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const selfClosing = rawTag.endsWith("/");
+    const inner = selfClosing ? rawTag.slice(0, -1).trim() : rawTag;
+    const sp = inner.search(/\s/);
+    const tag = (sp < 0 ? inner : inner.slice(0, sp)).toLowerCase();
+    const attrStr = sp < 0 ? "" : inner.slice(sp + 1);
+    const attrs = parseAttrs(attrStr);
+    const node = {
+      tag,
+      attrs,
+      classes: new Set((attrs.class || "").split(/\s+/).filter(Boolean)),
+      children: [],
+      parent: stack[stack.length - 1],
+      rawStart: lt,
+      rawEnd: gt + 1,
+    };
+    stack[stack.length - 1].children.push(node);
+
+    if (RAW_TEXT_TAGS.has(tag) && !selfClosing) {
+      const closeRe = new RegExp(`</${tag}\\s*>`, "i");
+      const rest = src.slice(i);
+      const cm = closeRe.exec(rest);
+      if (cm) {
+        node.children.push({ text: rest.slice(0, cm.index), parent: node });
+        i += cm.index + cm[0].length;
+      } else {
+        i = src.length;
+      }
+      continue;
+    }
+
+    if (!selfClosing && !VOID_TAGS.has(tag)) {
+      stack.push(node);
+    }
+  }
+  return root;
+}
+
+function isEl(n) {
+  return n && typeof n.tag === "string" && n.tag !== "#document";
+}
+
+function hasClass(el, cls) {
+  return isEl(el) && el.classes.has(cls);
+}
+
+function childEls(el) {
+  return (el && el.children ? el.children : []).filter(isEl);
+}
+
+function findFirst(root, pred) {
+  for (const ch of childEls(root)) {
+    if (pred(ch)) return ch;
+    const hit = findFirst(ch, pred);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findAll(root, pred, out = []) {
+  for (const ch of childEls(root)) {
+    if (pred(ch)) out.push(ch);
+    findAll(ch, pred, out);
+  }
+  return out;
+}
+
+function closest(el, pred) {
+  let cur = el;
+  while (cur && isEl(cur)) {
+    if (pred(cur)) return cur;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function textOf(node) {
+  if (!node) return "";
+  if (typeof node.text === "string") return node.text;
+  return (node.children || []).map(textOf).join("");
+}
+
+function cleanText(node) {
+  return textOf(node).replace(/\s+/g, " ").trim();
+}
+
+function cardTitle(article) {
+  const h2 = childEls(article).find((c) => c.tag === "h2");
+  if (!h2) return "";
+  // Ignore embedded button/edit chrome inside h2
+  const parts = [];
+  for (const ch of h2.children || []) {
+    if (typeof ch.text === "string") parts.push(ch.text);
+    else if (isEl(ch) && ch.tag !== "button" && !hasClass(ch, "emd-rmo-replay-btn")) {
+      parts.push(textOf(ch));
+    }
+  }
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
+function kindOf(article) {
+  if (!isEl(article)) return "";
+  for (const k of ["scr", "pro", "com", "rmo", "evt", "err"]) {
+    if (hasClass(article, k)) return k;
+  }
+  return "";
+}
+
+function sliceOf(el) {
+  const cell = closest(el, (n) => n.attrs && n.attrs["data-slc"] != null);
+  return cell ? parseInt(cell.attrs["data-slc"], 10) || 0 : 0;
+}
+
+function propPairs(card) {
+  const out = [];
+  for (const ch of childEls(card)) {
+    if ((ch.tag === "dl" || ch.tag === "div") && hasClass(ch, "props")) {
+      for (const row of childEls(ch)) {
+        if (row.tag !== "div") continue;
+        const dt = childEls(row).find((c) => c.tag === "dt");
+        const dd = childEls(row).find((c) => c.tag === "dd");
+        if (dt) out.push({ name: cleanText(dt), value: dd ? cleanText(dd) : "" });
+      }
+    }
+  }
+  return out;
+}
+
+function collections(card) {
+  const out = [];
+  for (const ch of childEls(card)) {
+    if ((ch.tag === "div" || ch.tag === "dl") && hasClass(ch, "props")) {
+      for (const table of childEls(ch)) {
+        if (table.tag !== "table" || !hasClass(table, "collection")) continue;
+        const cap = childEls(table).find((c) => c.tag === "caption");
+        const thead = childEls(table).find((c) => c.tag === "thead");
+        const tbody = childEls(table).find((c) => c.tag === "tbody");
+        const headers = thead ? findAll(thead, (c) => c.tag === "th").map(cleanText).filter(Boolean) : [];
+        const rows = tbody
+          ? childEls(tbody)
+              .filter((r) => r.tag === "tr")
+              .map((tr) =>
+                childEls(tr)
+                  .filter((td) => td.tag === "td")
+                  .map((td) => ({
+                    name: (td.attrs["data-prop"] || "").trim(),
+                    value: cleanText(td),
+                  }))
+              )
+          : [];
+        out.push({ caption: cap ? cleanText(cap) : "", headers, rows });
+      }
+    }
+  }
+  return out;
+}
+
+function parseMap(raw) {
+  const m = String(raw || "").match(/^([^:]+):\s*(.+?)\s*→\s*(.+)$/);
+  if (!m) return { raw, name: raw, inputs: "", outputs: "" };
+  return { raw, name: m[1].trim(), inputs: m[2].trim(), outputs: m[3].trim() };
+}
+
+function parseMapNote(text) {
+  const raw = String(text || "").replace(/\s+/g, " ").trim();
+  const arrow = raw.indexOf("→");
+  if (arrow < 0) return { inputs: [], outputs: [] };
+  let left = raw.slice(0, arrow).trim();
+  const right = raw.slice(arrow + 1).trim();
+  const colon = left.indexOf(":");
+  if (colon >= 0) left = left.slice(colon + 1).trim();
+  const splitProps = (s) => s.split(",").map((p) => p.trim()).filter(Boolean);
+  return { inputs: splitProps(left), outputs: splitProps(right) };
+}
+
+function extractMainHtml(rawHtml) {
+  const m = String(rawHtml || "").match(/<main\b[^>]*class=["'][^"']*\bemd\b[^"']*["'][^>]*>[\s\S]*?<\/main>/i);
+  return m ? m[0] : String(rawHtml || "").trim();
+}
+
+export function analyzeHtml(html) {
+  const tree = parseHtmlTree(html);
+  const titleEl = findFirst(tree, (n) => n.tag === "title");
+  const root = findFirst(tree, (n) => n.tag === "main" && hasClass(n, "emd"));
+  if (!root) {
+    throw new Error("No <main class=\"emd\"> element found.");
+  }
+  const board = findFirst(root, (n) => hasClass(n, "board")) || root;
+
+  const styleAttr = root.attrs.style || "";
+  const sliceStyleMatch = styleAttr.match(/--slices\s*:\s*(\d+)/);
+  const sliceCount = sliceStyleMatch ? parseInt(sliceStyleMatch[1], 10) : 0;
+  const maxSlc = Math.max(
+    0,
+    ...findAll(board, (n) => n.attrs && n.attrs["data-slc"] != null).map((n) => parseInt(n.attrs["data-slc"], 10) || 0)
+  );
+  const slices = sliceCount || maxSlc;
+
+  // Lanes
+  const boardKids = childEls(board);
+  const usrs = [];
+  const svcs = [];
+  const usrLanes = [];
+  const svcLanes = [];
+  for (let i = 0; i < boardKids.length; i++) {
+    const cell = boardKids[i];
+    if (!hasClass(cell, "lane") || !hasClass(cell, "open") || hasClass(cell, "emd-corner")) continue;
+    const chip = childEls(cell).find((c) => hasClass(c, "lane-label") || hasClass(c, "lba-head-label"));
+    const label = cleanText(chip || cell);
+    if (!label || label === "GWT") continue;
+    let j = i + 1;
+    while (j < boardKids.length && hasClass(boardKids[j], "lane")) j++;
+    const next = boardKids[j];
+    if (!next) continue;
+    const laneKey = (next.attrs["data-lane"] || "").trim();
+    if (hasClass(next, "uba")) {
+      usrs.push(label);
+      usrLanes.push({ name: label, lane: laneKey });
+    } else if (hasClass(next, "lba")) {
+      if (!svcs.includes(label)) {
+        svcs.push(label);
+        svcLanes.push({ name: label, lane: laneKey });
+      }
+    }
+  }
+
+  // WFLs
+  const wfls = boardKids
+    .filter((c) => hasClass(c, "wfl"))
+    .map((w, i) => {
+      const start = parseInt(w.attrs["data-slc"] || "1", 10) || 1;
+      const span = parseInt(w.attrs["data-span"] || "1", 10) || 1;
+      const spanEl = childEls(w).find((c) => c.tag === "span") || w;
+      return {
+        n: i + 1,
+        goal: cleanText(spanEl),
+        start,
+        end: start + span - 1,
+        span,
+      };
+    });
+  const wflFor = (slc) => wfls.find((w) => slc >= w.start && slc <= w.end) || null;
+
+  // Index byId and bySlice
+  const byId = new Map();
+  findAll(root, (n) => !!n.attrs.id).forEach((n) => {
+    if (!byId.has(n.attrs.id)) byId.set(n.attrs.id, n);
+  });
+
+  const mbaBySlc = {};
+  const lbaBySlc = {};
+  const ubaBySlc = {};
+  const mapsBySlc = {};
+  for (let s = 1; s <= slices; s++) {
+    mbaBySlc[s] = [];
+    lbaBySlc[s] = [];
+    ubaBySlc[s] = [];
+    mapsBySlc[s] = [];
+  }
+
+  for (const cell of boardKids) {
+    const s = parseInt(cell.attrs["data-slc"] || "0", 10);
+    if (!s) continue;
+    if (hasClass(cell, "mba")) {
+      if (!mbaBySlc[s]) mbaBySlc[s] = [];
+      if (!mapsBySlc[s]) mapsBySlc[s] = [];
+      for (const ch of childEls(cell)) {
+        if (ch.tag === "article") mbaBySlc[s].push(ch);
+        if (hasClass(ch, "map")) mapsBySlc[s].push(ch);
+      }
+    } else if (hasClass(cell, "lba")) {
+      if (!lbaBySlc[s]) lbaBySlc[s] = [];
+      const lane = cell.attrs["data-lane"] || "";
+      for (const ch of childEls(cell)) {
+        if (ch.tag === "article") {
+          ch._svcLane = lane;
+          lbaBySlc[s].push(ch);
+        }
+      }
+    } else if (hasClass(cell, "uba")) {
+      if (!ubaBySlc[s]) ubaBySlc[s] = [];
+      const lane = cell.attrs["data-lane"] || "";
+      let usr = usrs.find((u) => u.toLowerCase().startsWith(lane.replace(/-/g, " "))) || "";
+      if (!usr) {
+        usr =
+          usrs.find((u) => u.replace(/\s*\(.*$/, "").trim().toLowerCase().replace(/\s+/g, "-") === lane) ||
+          "";
+      }
+      for (const ch of childEls(cell)) {
+        if (ch.tag === "article") {
+          ch._usr = usr;
+          ch._usrLane = lane;
+          ubaBySlc[s].push(ch);
+        }
+      }
+    }
+  }
+
+  const svcNameFor = (card) => {
+    const lane = card._svcLane || "";
+    if (!lane) return svcs[0] || "";
+    return svcs.find((s) => s.toLowerCase().replace(/\s+/g, "-") === lane) || lane;
+  };
+
+  const cards = [];
+  const sliceMeta = [];
+  for (let s = 1; s <= slices; s++) {
+    for (const a of ubaBySlc[s]) {
+      cards.push({
+        id: a.attrs.id || "",
+        kind: kindOf(a).toUpperCase(),
+        title: cardTitle(a),
+        slc: s,
+        lane: a._usrLane || "",
+        props: propPairs(a),
+        collections: collections(a),
+        el: a,
+      });
+    }
+    for (const a of mbaBySlc[s]) {
+      cards.push({
+        id: a.attrs.id || "",
+        kind: kindOf(a).toUpperCase(),
+        title: cardTitle(a),
+        slc: s,
+        lane: "",
+        props: propPairs(a),
+        collections: collections(a),
+        el: a,
+      });
+    }
+    for (const a of lbaBySlc[s]) {
+      cards.push({
+        id: a.attrs.id || "",
+        kind: kindOf(a).toUpperCase(),
+        title: cardTitle(a),
+        slc: s,
+        lane: a._svcLane || "",
+        props: propPairs(a),
+        collections: collections(a),
+        el: a,
+      });
+    }
+    const hasCom = mbaBySlc[s].some((a) => kindOf(a) === "com");
+    const hasRmo = mbaBySlc[s].some((a) => kindOf(a) === "rmo");
+    const hasErr = lbaBySlc[s].some((a) => kindOf(a) === "err");
+    const wfl = wflFor(s);
+    sliceMeta.push({
+      slc: s,
+      type: hasCom ? "COM" : hasRmo ? "RMO" : "NAV",
+      hasErr,
+      wfl: wfl ? wfl.n : null,
+    });
+  }
+
+  const joins = [];
+  const joinsRaw = (root.attrs["data-joins"] || "").split(",").map((s) => s.trim()).filter(Boolean);
+  joinsRaw.forEach((pair, idx) => {
+    const [fromId, toId] = pair.split(":").map((s) => s.trim());
+    if (!fromId || !toId) return;
+    const fromEl = byId.get(fromId);
+    const toEl = byId.get(toId);
+    if (!fromEl || !toEl) return;
+    const fk = kindOf(fromEl);
+    const tk = kindOf(toEl);
+    const fs = sliceOf(fromEl);
+    const ts = sliceOf(toEl);
+    joins.push({
+      joinId: String(idx + 1),
+      fromId,
+      toId,
+      fromKind: fk.toUpperCase(),
+      toKind: tk.toUpperCase(),
+      fromTitle: cardTitle(fromEl),
+      toTitle: cardTitle(toEl),
+      fromSlc: fs,
+      toSlc: ts,
+      band: fk === "rmo" && tk === "scr" && ts > fs ? "upper" : "lower",
+      fromEl,
+      toEl,
+    });
+  });
+
+  const title = (titleEl && cleanText(titleEl)) || (wfls[0] && wfls[0].goal) || "EMD";
+
+  return {
+    title,
+    root,
+    board,
+    boardKids,
+    slices,
+    usrs,
+    svcs,
+    usrLanes,
+    svcLanes,
+    wfls,
+    wflFor,
+    mbaBySlc,
+    lbaBySlc,
+    ubaBySlc,
+    mapsBySlc,
+    svcNameFor,
+    cards,
+    sliceMeta,
+    joins,
+    byId,
+  };
+}
+
+export function getBoardHtml(html) {
+  return extractMainHtml(html);
+}
+
+export function listWorkflows(html) {
+  return analyzeHtml(html).wfls;
+}
+
+export function listSlices(html) {
+  return analyzeHtml(html).sliceMeta;
+}
+
+export function listUsers(html) {
+  return analyzeHtml(html).usrLanes;
+}
+
+export function listServices(html) {
+  return analyzeHtml(html).svcLanes;
+}
+
+export function listCards(html, filter) {
+  let list = analyzeHtml(html).cards.map(({ el, ...rest }) => rest);
+  if (filter && typeof filter === "object") {
+    if (filter.kind) {
+      const k = String(filter.kind).toUpperCase();
+      list = list.filter((c) => c.kind === k);
+    }
+    if (filter.slc != null) {
+      const s = Number(filter.slc);
+      list = list.filter((c) => c.slc === s);
+    }
+    if (filter.lane) {
+      const l = String(filter.lane);
+      list = list.filter((c) => c.lane === l);
+    }
+    if (filter.title) {
+      const q = String(filter.title).toLowerCase();
+      list = list.filter((c) => c.title.toLowerCase().includes(q));
+    }
+  }
+  return list;
+}
+
+export function listJoins(html) {
+  return analyzeHtml(html).joins.map(({ fromEl, toEl, joinId, ...rest }) => rest);
+}
+
+function scrPropSites(scr) {
+  const sites = [];
+  findAll(scr, (el) => el.attrs && el.attrs["data-prop"] != null).forEach((el) => {
+    const name = (el.attrs["data-prop"] || "").trim();
+    if (name) sites.push({ name, el });
+  });
+  if (sites.length) return sites;
+  findAll(
+    scr,
+    (el) =>
+      el.tag === "label" &&
+      ["text", "date", "dropdown", "check", "radio"].some((c) => hasClass(el, c))
+  ).forEach((lab) => {
+    const ctrl = findFirst(lab, (c) => c.tag === "input" || c.tag === "select");
+    if (!ctrl) return;
+    const firstTxt = (lab.children || []).find((c) => typeof c.text === "string");
+    const name = firstTxt ? firstTxt.text.trim() : "";
+    if (name) sites.push({ name, el: ctrl });
+  });
+  findAll(scr, (el) => el.tag === "table").forEach((table) => {
+    const thead = childEls(table).find((c) => c.tag === "thead");
+    const tbody = childEls(table).find((c) => c.tag === "tbody");
+    const headers = thead ? findAll(thead, (c) => c.tag === "th").map(cleanText) : [];
+    if (!tbody) return;
+    childEls(tbody)
+      .filter((r) => r.tag === "tr")
+      .forEach((tr) => {
+        childEls(tr).forEach((td, i) => {
+          if (td.tag === "td" && headers[i]) sites.push({ name: headers[i], el: td });
+        });
+      });
+  });
+  return sites;
+}
+
+function propValueOf(el) {
+  if (!el) return "";
+  if (el.tag === "input" || el.tag === "select" || el.tag === "textarea") {
+    return String(el.attrs.value || "").trim();
+  }
+  if (el.tag === "td") return cleanText(el);
+  if (el.tag === "dd") return cleanText(el);
+  const dd = childEls(el).find((c) => c.tag === "dd");
+  if (dd) return cleanText(dd);
+  return cleanText(el);
+}
+
+function propSitesOn(card, prop, wantVal = null) {
+  const sites = [];
+  for (const ch of childEls(card)) {
+    if ((ch.tag === "dl" || ch.tag === "div") && hasClass(ch, "props")) {
+      for (const row of childEls(ch)) {
+        if (row.tag === "div") {
+          const dt = childEls(row).find((c) => c.tag === "dt");
+          if (dt && cleanText(dt) === prop) {
+            const val = propValueOf(row);
+            if (wantVal == null || val === wantVal) sites.push({ el: row, prop, value: val });
+          }
+        } else if (row.tag === "table" && hasClass(row, "collection")) {
+          findAll(row, (td) => td.tag === "td" && (td.attrs["data-prop"] || "").trim() === prop).forEach((td) => {
+            const val = cleanText(td);
+            if (wantVal == null || val === wantVal) sites.push({ el: td, prop, value: val });
+          });
+        }
+      }
+    }
+  }
+  if (hasClass(card, "scr")) {
+    const matches = findAll(card, (el) => (el.attrs["data-prop"] || "").trim() === prop);
+    let candidates = matches;
+    if (wantVal == null) {
+      const live = matches.filter((el) => hasClass(el, "com-data") || hasClass(el, "rmo-data"));
+      if (live.length) candidates = live;
+    }
+    candidates.forEach((el) => {
+      const val = propValueOf(el);
+      if (wantVal == null || val === wantVal) sites.push({ el, prop, value: val });
+    });
+  }
+  return sites;
+}
+
+function propNamesOn(card) {
+  if (hasClass(card, "scr")) {
+    return [...new Set(scrPropSites(card).map((s) => s.name).filter(Boolean))];
+  }
+  const names = [];
+  propPairs(card).forEach((p) => {
+    if (p.name) names.push(p.name);
+  });
+  collections(card).forEach((c) => {
+    c.rows.forEach((r) =>
+      r.forEach((cell) => {
+        if (cell.name) names.push(cell.name);
+      })
+    );
+  });
+  return [...new Set(names)];
+}
+
+export function getPropertyFlow(html, filter) {
+  const info = analyzeHtml(html);
+  const nodesMap = new Map();
+  const edges = [];
+  const seenEdges = new Set();
+
+  function keyOf(card, prop, val) {
+    return (card.attrs.id || "") + "\0" + prop + "\0" + String(val ?? "");
+  }
+
+  function ensureNode(card, prop, value) {
+    const k = keyOf(card, prop, value);
+    if (!nodesMap.has(k)) {
+      nodesMap.set(k, {
+        key: k,
+        cardId: card.attrs.id || "",
+        kind: kindOf(card).toUpperCase(),
+        title: cardTitle(card),
+        slc: sliceOf(card),
+        prop,
+        value,
+      });
+    }
+    return k;
+  }
+
+  function linkSites(aCard, aProp, aValue, bCard, bProp, bValue, joinId, mapEl) {
+    if (!aCard || !bCard || !aProp || !bProp) return;
+    const a = ensureNode(aCard, aProp, aValue);
+    const b = ensureNode(bCard, bProp, bValue);
+    const pairKey = [a, b, String(joinId || "")].sort().join("|");
+    if (seenEdges.has(pairKey)) return;
+    seenEdges.add(pairKey);
+    edges.push({
+      from: a,
+      to: b,
+      joinId: joinId || null,
+      map: mapEl ? cleanText(mapEl) : null,
+    });
+  }
+
+  for (const j of info.joins) {
+    const s = sliceOf(hasClass(j.fromEl, "com") ? j.fromEl : j.toEl);
+    const mapEl = (info.mapsBySlc[s] || [])[0] || null;
+    const { inputs, outputs } = mapEl ? parseMapNote(cleanText(mapEl)) : { inputs: [], outputs: [] };
+    const fromNames = propNamesOn(j.fromEl);
+    const toNames = propNamesOn(j.toEl);
+    const mappedIn = new Set(inputs);
+    const mappedOut = new Set(outputs);
+
+    inputs.forEach((inp) => {
+      const fromSites = propSitesOn(j.fromEl, inp);
+      outputs.forEach((out) => {
+        const toSites = propSitesOn(j.toEl, out);
+        fromSites.forEach((fs) => {
+          toSites.forEach((ts) => linkSites(j.fromEl, inp, fs.value, j.toEl, out, ts.value, j.joinId, mapEl));
+        });
+      });
+    });
+
+    fromNames.forEach((p) => {
+      if (!toNames.includes(p)) return;
+      if (mappedIn.has(p) && mappedOut.size && !mappedOut.has(p)) return;
+      const fromSites = propSitesOn(j.fromEl, p);
+      const toSites = propSitesOn(j.toEl, p);
+      fromSites.forEach((fs) => {
+        toSites
+          .filter((ts) => ts.value === fs.value)
+          .forEach((ts) => linkSites(j.fromEl, p, fs.value, j.toEl, p, ts.value, j.joinId, null));
+      });
+    });
+  }
+
+  // Same-slice SCR <-> COM/RMO
+  for (let s = 1; s <= info.slices; s++) {
+    const host = info.mbaBySlc[s].find((a) => hasClass(a, "com") || hasClass(a, "rmo"));
+    if (!host) continue;
+    const hostNames = new Set(propNamesOn(host));
+    const wantClass = hasClass(host, "com") ? "com-data" : "rmo-data";
+    for (const scr of info.ubaBySlc[s].filter((a) => hasClass(a, "scr"))) {
+      const sites = scrPropSites(scr);
+      const liveByName = new Map();
+      sites.forEach((st) => {
+        if (hasClass(st.el, wantClass)) liveByName.set(st.name, true);
+      });
+      sites.forEach(({ name, el }) => {
+        if (!hostNames.has(name)) return;
+        if (liveByName.has(name) && !hasClass(el, wantClass)) return;
+        const val = propValueOf(el);
+        propSitesOn(host, name, val).forEach((hs) => {
+          linkSites(scr, name, val, host, name, hs.value, null, null);
+        });
+      });
+    }
+  }
+
+  let nodes = [...nodesMap.values()];
+  let outEdges = edges;
+  const fProp = filter && filter.prop ? String(filter.prop).trim() : "";
+  const fCard = filter && filter.cardId ? String(filter.cardId).trim() : "";
+  if (fProp || fCard) {
+    const keep = new Set(
+      nodes
+        .filter((n) => (!fProp || n.prop === fProp) && (!fCard || n.cardId === fCard))
+        .map((n) => n.key)
+    );
+    outEdges = edges.filter((e) => keep.has(e.from) || keep.has(e.to));
+    const connected = new Set(keep);
+    outEdges.forEach((e) => {
+      connected.add(e.from);
+      connected.add(e.to);
+    });
+    nodes = nodes.filter((n) => connected.has(n.key));
+  }
+  return { nodes, edges: outEdges };
+}
+
+export function getAst(html) {
+  const info = analyzeHtml(html);
+  const {
+    title,
+    slices,
+    usrs,
+    svcs,
+    wfls,
+    wflFor,
+    mbaBySlc,
+    lbaBySlc,
+    ubaBySlc,
+    mapsBySlc,
+    svcNameFor,
+    joins,
+  } = info;
+
+  function schemaNames(card) {
+    const pairs = propPairs(card);
+    if (pairs.length) return pairs.map((p) => p.name).join(", ");
+    const cols = collections(card);
+    if (!cols.length) return "";
+    if (cols.length === 1) return "[" + cols[0].headers.join(", ") + "]";
+    return cols.map((c) => (c.caption || "collection") + " [" + c.headers.join(", ") + "]").join("; ");
+  }
+
+  function cardLine(kind, card, sideName) {
+    const head = "- " + kind.toUpperCase() + " " + cardTitle(card);
+    const side = sideName ? " (" + sideName + ")" : "";
+    const cols = collections(card);
+    if (cols.length) {
+      const body = cols
+        .map((c) => {
+          const name = c.caption ? c.caption + " " : "";
+          if (!c.rows.length) return name + "(empty) [" + c.headers.join(", ") + "]";
+          return (
+            name +
+            c.rows
+              .map((row) => row.map((cell, i) => (cell.name || c.headers[i] || "") + " = " + cell.value).join(", "))
+              .join("; ")
+          );
+        })
+        .join("; ");
+      return head + side + ": " + body;
+    }
+    const pairs = propPairs(card);
+    if (pairs.length) return head + side + ": " + pairs.map((p) => p.name + " = " + p.value).join(", ");
+    return head + side;
+  }
+
+  const comCat = new Map();
+  const evtCat = new Map();
+  const rmoCat = new Map();
+  const errCat = new Map();
+  const mapCat = [];
+
+  for (let s = 1; s <= slices; s++) {
+    for (const card of mbaBySlc[s]) {
+      const k = kindOf(card);
+      const t = cardTitle(card);
+      if (k === "com" && !comCat.has(t)) {
+        const from = ubaBySlc[s].find((a) => kindOf(a) === "scr" || kindOf(a) === "pro");
+        const to = lbaBySlc[s].find((a) => kindOf(a) === "evt" || kindOf(a) === "err");
+        comCat.set(t, {
+          title: t,
+          props: schemaNames(card),
+          from: from ? kindOf(from).toUpperCase() + " " + cardTitle(from) : "",
+          to: to ? kindOf(to).toUpperCase() + " " + cardTitle(to) : "",
+          fails: "",
+        });
+        mapsBySlc[s].forEach((m) => {
+          const parsed = parseMap(cleanText(m));
+          mapCat.push({
+            ...parsed,
+            on: "COM " + t + " → " + (to ? kindOf(to).toUpperCase() + " " + cardTitle(to) : "?") + " (SLC" + s + ")",
+          });
+        });
+      }
+      if (k === "rmo" && !rmoCat.has(t)) {
+        const schema = schemaNames(card);
+        const isColl = schema.includes("[");
+        rmoCat.set(t, {
+          title: t,
+          props: isColl ? "" : schema,
+          collections: isColl ? schema : "",
+          from: [],
+          to: "",
+          svc: svcs[0] || "",
+        });
+        mapsBySlc[s].forEach((m) => {
+          const parsed = parseMap(cleanText(m));
+          mapCat.push({ ...parsed, on: "→ RMO " + t + " (SLC" + s + ")" });
+        });
+      }
+    }
+    for (const card of lbaBySlc[s]) {
+      const k = kindOf(card);
+      const t = cardTitle(card);
+      if (k === "evt" && !evtCat.has(t)) {
+        const fromCom = mbaBySlc[s].find((a) => kindOf(a) === "com");
+        evtCat.set(t, {
+          title: t,
+          svc: svcNameFor(card),
+          props: schemaNames(card),
+          from: fromCom ? "COM " + cardTitle(fromCom) : "",
+          to: [],
+        });
+      }
+      if (k === "err" && !errCat.has(t)) {
+        const fromCom = mbaBySlc[s].find((a) => kindOf(a) === "com");
+        errCat.set(t, {
+          title: t,
+          on: fromCom ? "COM " + cardTitle(fromCom) + " (SLC" + s + ")" : "SLC" + s,
+          to: "",
+          slc: s,
+        });
+      }
+    }
+  }
+
+  const arrows = [];
+  for (const j of joins) {
+    arrows.push(
+      j.fromKind + " " + j.fromTitle + " (SLC" + j.fromSlc + ") → " + j.toKind + " " + j.toTitle + " (SLC" + j.toSlc + ")"
+    );
+    if (j.fromKind === "EVT" && j.toKind === "RMO") {
+      if (evtCat.has(j.fromTitle) && !evtCat.get(j.fromTitle).to.includes("RMO " + j.toTitle)) {
+        evtCat.get(j.fromTitle).to.push("RMO " + j.toTitle);
+      }
+      if (rmoCat.has(j.toTitle) && !rmoCat.get(j.toTitle).from.includes("EVT " + j.fromTitle)) {
+        rmoCat.get(j.toTitle).from.push("EVT " + j.fromTitle);
+      }
+    }
+    if (j.fromKind === "RMO" && j.toKind === "SCR" && rmoCat.has(j.fromTitle)) {
+      rmoCat.get(j.fromTitle).to = "SCR " + j.toTitle;
+    }
+    if (j.fromKind === "ERR" && j.toKind === "SCR" && errCat.has(j.fromTitle)) {
+      errCat.get(j.fromTitle).to = "SCR " + j.toTitle + " (SLC" + j.toSlc + ")";
+      const com = mbaBySlc[errCat.get(j.fromTitle).slc]?.find((a) => kindOf(a) === "com");
+      if (com && comCat.has(cardTitle(com))) {
+        const c = comCat.get(cardTitle(com));
+        const fail = "ERR " + j.fromTitle + " → SCR " + j.toTitle;
+        c.fails = c.fails ? c.fails + "; " + fail : fail;
+      }
+    }
+  }
+
+  rmoCat.forEach((meta) => {
+    if (meta.to) return;
+    for (let s = 1; s <= slices; s++) {
+      if (!mbaBySlc[s].some((a) => kindOf(a) === "rmo" && cardTitle(a) === meta.title)) continue;
+      const scr = ubaBySlc[s].find((a) => kindOf(a) === "scr" || kindOf(a) === "pro");
+      if (scr) {
+        meta.to = kindOf(scr).toUpperCase() + " " + cardTitle(scr);
+        break;
+      }
+    }
+  });
+  evtCat.forEach((meta) => {
+    if (!meta.to.length) meta.to = ["none"];
+  });
+
+  const out = [];
+  out.push("# EMD: " + title);
+  out.push("");
+  out.push("**USRs:** " + (usrs.length ? usrs.join(", ") : "(none)"));
+  out.push("**SVCs:** " + (svcs.length ? svcs.join(", ") : "(none)"));
+  out.push("");
+
+  out.push("**COMs:**");
+  if (!comCat.size) out.push("(none)");
+  comCat.forEach((c) => {
+    out.push("- COM " + c.title);
+    out.push("  - properties: " + (c.props || "(none)"));
+    if (c.from) out.push("  - from: " + c.from);
+    if (c.to) out.push("  - to: " + c.to);
+    if (c.fails) out.push("  - fails: " + c.fails);
+  });
+
+  out.push("**EVTs:**");
+  if (!evtCat.size) out.push("(none)");
+  evtCat.forEach((e) => {
+    out.push("- EVT " + e.title + " (" + e.svc + ")");
+    out.push("  - properties: " + (e.props || "(none)"));
+    if (e.from) out.push("  - from: " + e.from);
+    out.push("  - to: " + e.to.join(", "));
+  });
+
+  out.push("**RMOs:**");
+  if (!rmoCat.size) out.push("(none)");
+  rmoCat.forEach((r) => {
+    out.push("- RMO " + r.title + (r.svc ? " (" + r.svc + ")" : ""));
+    if (r.collections) out.push("  - collections: " + r.collections);
+    else out.push("  - properties: " + (r.props || "(none)"));
+    out.push("  - from: " + (r.from.length ? r.from.join(", ") : "none"));
+    if (r.to) out.push("  - to: " + r.to);
+  });
+
+  out.push("");
+  out.push("**WFLs:**");
+  if (!wfls.length) out.push("(none)");
+  wfls.forEach((w) => out.push("- WFL" + w.n + " " + w.goal + ": SLC" + w.start + "–SLC" + w.end));
+
+  out.push("");
+  out.push("**MAPs:**");
+  if (!mapCat.length) out.push("(none)");
+  else mapCat.forEach((m) => out.push("- MAP " + m.name + ": " + m.inputs + " → " + m.outputs + ", on " + m.on));
+
+  out.push("");
+  out.push("**ERRs:**");
+  if (!errCat.size) out.push("(none)");
+  else errCat.forEach((e) => out.push("- ERR " + e.title + ", on " + e.on + (e.to ? " → " + e.to : "")));
+
+  out.push("");
+  out.push("**Diagram:**");
+  out.push("");
+  out.push("| | " + Array.from({ length: slices }, (_, i) => "SLC" + (i + 1)).join(" | ") + " |");
+  out.push("|" + Array.from({ length: slices + 1 }, () => "---").join("|") + "|");
+
+  const wflRow = ["| **WFL** |"];
+  for (let s = 1; s <= slices; s++) {
+    const w = wflFor(s);
+    wflRow.push(!w ? " |" : s === w.start ? " WFL" + w.n + " " + w.goal + " |" : " WFL" + w.n + " |");
+  }
+  out.push(wflRow.join(""));
+
+  usrs.forEach((usr) => {
+    const lk = usr.replace(/\s*\(.*$/, "").trim().toLowerCase().replace(/\s+/g, "-");
+    const row = ["| **UBA: " + usr + "** |"];
+    for (let s = 1; s <= slices; s++) {
+      const use = ubaBySlc[s].filter((a) => a._usrLane === lk || a._usr === usr);
+      row.push(use.length ? " " + use.map((a) => kindOf(a).toUpperCase() + " " + cardTitle(a)).join(", ") + " |" : " |");
+    }
+    out.push(row.join(""));
+  });
+
+  const mbaRow = ["| **MBA** |"];
+  for (let s = 1; s <= slices; s++) {
+    const cards = mbaBySlc[s];
+    if (!cards.length) {
+      mbaRow.push(" |");
+      continue;
+    }
+    const maps = mapsBySlc[s].map((m) => "MAP " + parseMap(cleanText(m)).name);
+    mbaRow.push(
+      " " +
+        cards.map((a) => kindOf(a).toUpperCase() + " " + cardTitle(a)).join(", ") +
+        (maps.length ? " ← " + maps.join(", ") : "") +
+        " |"
+    );
+  }
+  out.push(mbaRow.join(""));
+
+  svcs.forEach((svc) => {
+    const lk = svc.toLowerCase().replace(/\s+/g, "-");
+    const row = ["| **LBA: " + svc + "** |"];
+    for (let s = 1; s <= slices; s++) {
+      const use = lbaBySlc[s].filter((a) => a._svcLane === lk);
+      row.push(use.length ? " " + use.map((a) => kindOf(a).toUpperCase() + " " + cardTitle(a)).join(", ") + " |" : " |");
+    }
+    out.push(row.join(""));
+  });
+
+  const gwtCells = info.boardKids.filter((c) => hasClass(c, "gwt"));
+  const gwtRow = ["| **GWT** |"];
+  for (let s = 1; s <= slices; s++) {
+    const cell = gwtCells.find((c) => parseInt(c.attrs["data-slc"] || "0", 10) === s);
+    const has = cell && findFirst(cell, (n) => n.tag === "article");
+    gwtRow.push(has ? " yes |" : " |");
+  }
+  out.push(gwtRow.join(""));
+
+  out.push("");
+  out.push("**Slice types:**");
+  const comS = info.sliceMeta.filter((m) => m.type === "COM").map((m) => (m.hasErr ? "SLC" + m.slc + " (ERR)" : "SLC" + m.slc));
+  const rmoS = info.sliceMeta.filter((m) => m.type === "RMO").map((m) => "SLC" + m.slc);
+  const navS = info.sliceMeta.filter((m) => m.type === "NAV").map((m) => "SLC" + m.slc);
+  if (comS.length) out.push("- COM slices: " + comS.join(", "));
+  if (rmoS.length) out.push("- RMO slices: " + rmoS.join(", "));
+  if (navS.length) out.push("- NAV slices: " + navS.join(", "));
+
+  out.push("");
+  out.push("**Arrows between SLCs:**");
+  if (!arrows.length) out.push("(none)");
+  else arrows.forEach((a) => out.push("- " + a));
+
+  out.push("");
+  out.push("**Properties:**");
+  out.push("");
+  wfls.forEach((w) => {
+    out.push("**WFL" + w.n + " " + w.goal + " (SLC" + w.start + "–SLC" + w.end + ")**");
+    out.push("");
+    for (let s = w.start; s <= w.end; s++) {
+      const m = info.sliceMeta[s - 1];
+      const kindLbl = m.type === "COM" ? (m.hasErr ? "COM slice, ERR" : "COM slice") : m.type === "RMO" ? "RMO slice" : "NAV slice";
+      out.push("**SLC" + s + " (" + kindLbl + ")**");
+      ubaBySlc[s].forEach((a) => {
+        const who = a._usr ? " (" + a._usr.replace(/\s*\(.*$/, "").trim() + ")" : "";
+        out.push("- " + kindOf(a).toUpperCase() + " " + cardTitle(a) + who);
+      });
+      mbaBySlc[s].forEach((a) => {
+        out.push(cardLine(kindOf(a), a, kindOf(a) === "rmo" ? svcs[0] || "" : ""));
+      });
+      mapsBySlc[s].forEach((mp) => {
+        const parsed = parseMap(cleanText(mp));
+        out.push("  - MAP " + parsed.name + ": " + parsed.inputs + " → " + parsed.outputs);
+      });
+      lbaBySlc[s].forEach((a) => {
+        out.push(cardLine(kindOf(a), a, svcNameFor(a)));
+      });
+      out.push("");
+    }
+  });
+
+  return out.join("\n").replace(/\n{3,}/g, "\n\n") + "\n";
+}

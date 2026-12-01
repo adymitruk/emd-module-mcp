@@ -1,0 +1,14 @@
+{
+  "name": "emd-mcp",
+  "version": "1.0.0",
+  "description": "MCP stdio server and browser WebSocket bridge for Event Model Diagrams",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": {
+    "emd-mcp": "server.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}
