@@ -427,6 +427,14 @@ export function analyzeHtml(html) {
           ch._usr = usr;
           ch._usrLane = lane;
           ubaBySlc[s].push(ch);
+        } else if (hasClass(ch, "pro-dock")) {
+          for (const sub of childEls(ch)) {
+            if (sub.tag === "article") {
+              sub._usr = usr;
+              sub._usrLane = lane;
+              ubaBySlc[s].push(sub);
+            }
+          }
         }
       }
     }
@@ -731,21 +739,19 @@ export function getPropertyFlow(html, filter) {
     });
   }
 
-  for (const j of info.joins) {
-    const s = sliceOf(hasClass(j.fromEl, "com") ? j.fromEl : j.toEl);
-    const mapEl = (info.mapsBySlc[s] || [])[0] || null;
+  function linkCardPair(fromEl, toEl, joinId, mapEl) {
     const { inputs, outputs } = mapEl ? parseMapNote(cleanText(mapEl)) : { inputs: [], outputs: [] };
-    const fromNames = propNamesOn(j.fromEl);
-    const toNames = propNamesOn(j.toEl);
+    const fromNames = propNamesOn(fromEl);
+    const toNames = propNamesOn(toEl);
     const mappedIn = new Set(inputs);
     const mappedOut = new Set(outputs);
 
     inputs.forEach((inp) => {
-      const fromSites = propSitesOn(j.fromEl, inp);
+      const fromSites = propSitesOn(fromEl, inp);
       outputs.forEach((out) => {
-        const toSites = propSitesOn(j.toEl, out);
+        const toSites = propSitesOn(toEl, out);
         fromSites.forEach((fs) => {
-          toSites.forEach((ts) => linkSites(j.fromEl, inp, fs.value, j.toEl, out, ts.value, j.joinId, mapEl));
+          toSites.forEach((ts) => linkSites(fromEl, inp, fs.value, toEl, out, ts.value, joinId, mapEl));
         });
       });
     });
@@ -753,14 +759,20 @@ export function getPropertyFlow(html, filter) {
     fromNames.forEach((p) => {
       if (!toNames.includes(p)) return;
       if (mappedIn.has(p) && mappedOut.size && !mappedOut.has(p)) return;
-      const fromSites = propSitesOn(j.fromEl, p);
-      const toSites = propSitesOn(j.toEl, p);
+      const fromSites = propSitesOn(fromEl, p);
+      const toSites = propSitesOn(toEl, p);
       fromSites.forEach((fs) => {
         toSites
           .filter((ts) => ts.value === fs.value)
-          .forEach((ts) => linkSites(j.fromEl, p, fs.value, j.toEl, p, ts.value, j.joinId, null));
+          .forEach((ts) => linkSites(fromEl, p, fs.value, toEl, p, ts.value, joinId, null));
       });
     });
+  }
+
+  for (const j of info.joins) {
+    const s = sliceOf(hasClass(j.fromEl, "com") ? j.fromEl : j.toEl);
+    const mapEl = (info.mapsBySlc[s] || [])[0] || null;
+    linkCardPair(j.fromEl, j.toEl, j.joinId, mapEl);
   }
 
   // Same-slice SCR <-> COM/RMO
@@ -783,6 +795,32 @@ export function getPropertyFlow(html, filter) {
           linkSites(scr, name, val, host, name, hs.value, null, null);
         });
       });
+    }
+    // Bridge 2-slice PRO unit properties (TODO RMO on slice s -> COM on slice s+1)
+    if (hasClass(host, "rmo") && s < info.slices) {
+      const hasLeftPro = info.ubaBySlc[s].some((a) => hasClass(a, "pro"));
+      const hasRightPro = info.ubaBySlc[s + 1].some((a) => hasClass(a, "pro"));
+      const nextCom = info.mbaBySlc[s + 1].find((a) => hasClass(a, "com"));
+      if (hasLeftPro && hasRightPro && nextCom) {
+        const comNames = new Set(propNamesOn(nextCom));
+        propNamesOn(host).forEach((name) => {
+          if (!comNames.has(name)) return;
+          propSitesOn(host, name).forEach((rs) => {
+            propSitesOn(nextCom, name, rs.value).forEach((cs) => {
+              linkSites(host, name, rs.value, nextCom, name, cs.value, null, null);
+            });
+          });
+        });
+      }
+    }
+    // Implicit same-slice COM -> EVT/ERR write edge
+    if (hasClass(host, "com")) {
+      const mapEl = (info.mapsBySlc[s] || [])[0] || null;
+      for (const lba of info.lbaBySlc[s] || []) {
+        if (hasClass(lba, "evt") || hasClass(lba, "err")) {
+          linkCardPair(host, lba, null, mapEl);
+        }
+      }
     }
   }
 

@@ -86,12 +86,42 @@
         const wfls = edit.wflList(board);
         const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
         const owner = wfls[wflIndex] || null;
+        const requestedAt = Number.isFinite(Number(p.at)) ? Number(p.at) : null;
+        if (requestedAt != null && edit.isProSeam && edit.isProSeam(board, requestedAt)) {
+          throw new Error("Cannot insert a slice between the two halves of a locked PRO unit.");
+        }
+        const st = p.type ? String(p.type).toLowerCase() : null;
+        if (st === "pro" && edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const insertAt =
+            requestedAt != null
+              ? requestedAt
+              : owner
+                ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
+                : edit.sliceCount(root) + 1;
+          const evs = [];
+          let targetWflIdx = wflIndex;
+          if (!owner) {
+            targetWflIdx = 0;
+            evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+          }
+          evs.push({
+            type: "SliceAdded",
+            wflIndex: targetWflIdx,
+            sliceType: "pro",
+            at: insertAt,
+            autoPlaceholder: true,
+          });
+          edit.appendEvents(evs);
+          edit.placeOverlays();
+          edit.afterPaint();
+          return { slc: insertAt, rightSlc: insertAt + 1, type: "pro" };
+        }
         edit.beginDraft();
         const at = owner
           ? edit.insertColumn(
               board,
               root,
-              Number.isFinite(Number(p.at)) ? Number(p.at) : (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1),
+              requestedAt != null ? requestedAt : (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1),
               { ownerWfl: owner }
             )
           : edit.insertColumn(board, root, edit.sliceCount(root) + 1, { newWfl: true, goal: "New workflow" });
@@ -99,15 +129,15 @@
           edit.endDraft(false);
           throw new Error("Failed to insert slice.");
         }
-        if (p.type) {
-          edit.applyType(board, root, at, String(p.type).toLowerCase());
+        if (st) {
+          edit.applyType(board, root, at, st);
         } else {
           edit.markTemplate(board, at);
         }
         edit.commitNow();
         edit.retileNow();
         edit.afterPaint();
-        return { slc: at, type: p.type || null };
+        return st === "pro" ? { slc: at, rightSlc: at + 1, type: "pro" } : { slc: at, type: st };
       }
       case "edit_set_joins": {
         const edit = window.emdEdit;

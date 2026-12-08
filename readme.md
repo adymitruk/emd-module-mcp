@@ -6,7 +6,7 @@ Model Context Protocol (MCP) server and live browser bridge for Event Model Diag
 
 - **Zero external dependencies** — runs directly on Node.js (`v20+`).
 - **Offline board inspection** — pass `filePath` to report tools (`get_ast`, `get_board_html`, `list_workflows`, `list_slices`, `list_users`, `list_services`, `list_cards`, `list_joins`, `get_property_flow`, `export_ast`) to inspect any `.emd` or `.emd.html` file on disk without opening a browser.
-- **Live browser / Electron bridge** — when enabled in Settings (**Modules → MCP Bridge**), `module.js` connects to `ws://127.0.0.1:4789/ws` so MCP clients can drive view preferences, hover locks, RMO history replayer, connector reveal scrolling, and `modules/edit` mutations live.
+- **Live browser / Electron bridge** — when enabled in Settings (**Modules → MCP Bridge**), `module.js` connects to `ws://127.0.0.1:4789/ws` so MCP clients can drive view preferences, hover locks, RMO history replayer, connector reveal scrolling, and `modules/edit` mutations live (`edit_add_slice` supports 2-slice split-gear `pro` units; `edit_set_joins` enforces single-SVC EVTs per RMO).
 - **EMD.md compiler** — `compile_emd` compiles `EMD.md` markdown into standalone `.emd.html` via `../../diagram/compile.js`.
 
 ## Run (stdio MCP)

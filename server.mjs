@@ -252,7 +252,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_slice",
-    description: "Insert and optionally populate a slice (COM/RMO/NAV/ERR/PRO) on the connected live board.",
+    description: "Insert and optionally populate a slice (COM/RMO/NAV/ERR/PRO) on the connected live board. PRO creates a locked 2-slice split-gear unit (RMO TODO -> PRO -> COM -> EVT).",
     inputSchema: {
       type: "object",
       properties: {
@@ -264,7 +264,7 @@ const TOOLS = [
   },
   {
     name: "edit_set_joins",
-    description: "Set EVT→RMO or RMO/ERR→SCR joins on a target card on the connected live board.",
+    description: "Set EVT→RMO or RMO/ERR→SCR joins on a target card on the connected live board (enforces single-SVC EVTs per RMO; use a PRO unit to cross services).",
     inputSchema: {
       type: "object",
       properties: {

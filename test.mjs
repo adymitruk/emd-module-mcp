@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -148,6 +150,75 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       },
     });
     assert.match(compileRes.result.content[0].text, /<main class="emd" style="--slices: 5"/);
+
+    // Cross-service 2-slice PRO unit: RMO TODO -> PRO -> COM -> EVT across Billing -> Fulfillment
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-mcp-pro-"));
+    try {
+      const proHtmlPath = path.join(tmpDir, "pro-cross-svc.emd.html");
+      const proMd = [
+        "# EMD: PRO Cross-Service",
+        "",
+        "**USRs:** System (Automation)",
+        "**SVCs:** Billing, Fulfillment",
+        "",
+        "**WFLs:**",
+        "- WFL1 Cross-service dispatch: SLC1-SLC3",
+        "",
+        "**Arrows between SLCs:**",
+        "- EVT Order Paid (SLC1) → RMO Pending Shipments (SLC2)",
+        "",
+        "**Diagram:**",
+        "",
+        "| | SLC1 | SLC2 | SLC3 |",
+        "|---|---|---|---|",
+        "| **WFL** | WFL1 Cross-service dispatch | WFL1 | WFL1 |",
+        "| **UBA: System (Automation)** | | PRO Auto Dispatch | PRO Auto Dispatch |",
+        "| **MBA** | | RMO Pending Shipments | COM Dispatch Order |",
+        "| **LBA: Billing** | EVT Order Paid | | |",
+        "| **LBA: Fulfillment** | | | EVT Shipment Dispatched |",
+        "",
+        "**Properties:**",
+        "",
+        "**SLC1 (COM slice)**",
+        "- EVT Order Paid (Billing): orderId = O-1",
+        "",
+        "**SLC2 (RMO slice)**",
+        "- RMO Pending Shipments (Billing): orderId = O-1",
+        "",
+        "**SLC3 (COM slice)**",
+        "- COM Dispatch Order: orderId = O-1",
+        "- EVT Shipment Dispatched (Fulfillment): orderId = O-1",
+      ].join("\n");
+      const proCompile = await client.request("tools/call", {
+        name: "compile_emd",
+        arguments: { emdMarkdown: proMd, outputPath: proHtmlPath },
+      });
+      assert.equal(JSON.parse(proCompile.result.content[0].text).ok, true);
+      const compiledHtml = fs.readFileSync(proHtmlPath, "utf8");
+      assert.match(compiledHtml, /pro-dock-left/);
+      assert.match(compiledHtml, /pro-dock-right/);
+
+      const cardsRes = await client.request("tools/call", {
+        name: "list_cards",
+        arguments: { filePath: proHtmlPath },
+      });
+      const cards = JSON.parse(cardsRes.result.content[0].text);
+      const proCards = cards.filter((c) => c.kind === "PRO");
+      assert.equal(proCards.length, 2);
+      assert.ok(cards.some((c) => c.kind === "EVT" && c.lane === "fulfillment"));
+
+      const proFlowRes = await client.request("tools/call", {
+        name: "get_property_flow",
+        arguments: { filePath: proHtmlPath, prop: "orderId" },
+      });
+      const proFlow = JSON.parse(proFlowRes.result.content[0].text);
+      assert.ok(proFlow.nodes.some((n) => n.kind === "RMO"));
+      assert.ok(proFlow.nodes.some((n) => n.kind === "COM"));
+      assert.ok(proFlow.nodes.some((n) => n.kind === "EVT" && n.title === "Shipment Dispatched"));
+      assert.ok(proFlow.edges.length >= 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   } finally {
     await client.close();
   }
