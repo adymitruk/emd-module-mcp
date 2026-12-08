@@ -135,7 +135,7 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       arguments: { filePath: unconfPath },
     });
     const slices = JSON.parse(slicesRes.result.content[0].text);
-    assert.equal(slices.length, 55);
+    assert.equal(slices.length, 62);
 
     const astRes = await client.request("tools/call", {
       name: "get_ast",
