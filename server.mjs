@@ -28,6 +28,7 @@ const { compileHtml, emdToEvents } = require(path.join(repoRoot, "diagram", "com
 const builder = require(path.join(repoRoot, "diagram", "builder.js"));
 const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
 const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
+const hasEditOnDisk = fs.existsSync(path.join(repoRoot, "modules", "edit", "module.json"));
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -141,6 +142,7 @@ const TOOLS = [
   },
   {
     name: "analyze_board",
+    requiresCapability: "analyzer",
     description: "Run Information Correctness analysis to find values or connectors with no source in the EMD.",
     inputSchema: {
       type: "object",
@@ -258,6 +260,7 @@ const TOOLS = [
   // Live edit actions (require modules/edit)
   {
     name: "edit_set_board_title",
+    requiresCapability: "edit",
     description: "Set the board title on the connected live board.",
     inputSchema: {
       type: "object",
@@ -267,6 +270,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_workflow",
+    requiresCapability: "edit",
     description: "Start a new workflow on the connected live board (requires modules/edit).",
     inputSchema: {
       type: "object",
@@ -277,6 +281,7 @@ const TOOLS = [
   },
   {
     name: "edit_rename_workflow",
+    requiresCapability: "edit",
     description: "Rename an existing workflow goal on the connected live board (0-based wflIndex).",
     inputSchema: {
       type: "object",
@@ -289,6 +294,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_user",
+    requiresCapability: "edit",
     description: "Add a UBA actor/user swim lane to the connected live board.",
     inputSchema: {
       type: "object",
@@ -298,6 +304,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_service",
+    requiresCapability: "edit",
     description: "Add an LBA service swim lane to the connected live board.",
     inputSchema: {
       type: "object",
@@ -307,6 +314,7 @@ const TOOLS = [
   },
   {
     name: "edit_rename_lane",
+    requiresCapability: "edit",
     description: "Rename a USR or SVC swim lane on the connected live board.",
     inputSchema: {
       type: "object",
@@ -320,6 +328,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_slice",
+    requiresCapability: "edit",
     description: "Insert and optionally populate a slice (COM/RMO/NAV/ERR/PRO) on the connected live board. COM auto-creates COM+EVT; PRO creates a locked 2-slice split-gear unit (RMO TODO -> PRO -> COM -> EVT).",
     inputSchema: {
       type: "object",
@@ -332,6 +341,7 @@ const TOOLS = [
   },
   {
     name: "edit_remove_slice",
+    requiresCapability: "edit",
     description: "Remove a slice (1-based slc) from the connected live board.",
     inputSchema: {
       type: "object",
@@ -341,6 +351,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_card",
+    requiresCapability: "edit",
     description: "Add a SCR, PRO, COM, RMO, EVT, or ERR card to a slice on the connected live board.",
     inputSchema: {
       type: "object",
@@ -367,6 +378,7 @@ const TOOLS = [
   },
   {
     name: "edit_update_card",
+    requiresCapability: "edit",
     description: "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, update props/collections, or update screen wireframe.",
     inputSchema: {
       type: "object",
@@ -390,6 +402,7 @@ const TOOLS = [
   },
   {
     name: "edit_remove_card",
+    requiresCapability: "edit",
     description: "Remove an existing card by id from the connected live board.",
     inputSchema: {
       type: "object",
@@ -399,6 +412,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_join",
+    requiresCapability: "edit",
     description: "Add a directional join connector from one card to a later card on the connected live board.",
     inputSchema: {
       type: "object",
@@ -411,6 +425,7 @@ const TOOLS = [
   },
   {
     name: "edit_set_joins",
+    requiresCapability: "edit",
     description: "Set EVT→RMO or RMO/ERR→SCR joins on a target card on the connected live board (enforces single-SVC EVTs per RMO; use a PRO unit to cross services).",
     inputSchema: {
       type: "object",
@@ -423,6 +438,7 @@ const TOOLS = [
   },
   {
     name: "edit_add_map",
+    requiresCapability: "edit",
     description: "Add or update a MAP property-translation note on a slice (e.g. 'Signup Url: signupToken → signupUrl').",
     inputSchema: {
       type: "object",
@@ -449,9 +465,29 @@ function textResult(data) {
   return { content: [{ type: "text", text }] };
 }
 
+function visibleTools(bridge) {
+  const caps = bridge && typeof bridge.activeCapabilities === "function" ? bridge.activeCapabilities() : null;
+  return TOOLS.filter((t) => {
+    if (!t.requiresCapability) return true;
+    if (!caps) {
+      if (t.requiresCapability === "analyzer") return !!analyzerCore;
+      if (t.requiresCapability === "edit") return hasEditOnDisk;
+      return false;
+    }
+    return caps[t.requiresCapability] === true;
+  }).map(({ requiresCapability: _req, ...pub }) => pub);
+}
+
 async function handleToolCall(name, args, bridge) {
   const p = args && typeof args === "object" ? args : {};
   const hasFile = typeof p.filePath === "string" && p.filePath.trim().length > 0;
+  const caps = bridge && typeof bridge.activeCapabilities === "function" ? bridge.activeCapabilities() : null;
+  const toolDef = TOOLS.find((t) => t.name === name);
+  if (!hasFile && caps && toolDef && toolDef.requiresCapability && caps[toolDef.requiresCapability] !== true) {
+    throw new Error(
+      `Tool '${name}' requires the '${toolDef.requiresCapability}' module to be enabled on the connected board.`
+    );
+  }
 
   if (name === "compile_emd") {
     let md = typeof p.emdMarkdown === "string" ? p.emdMarkdown : "";
@@ -516,12 +552,20 @@ async function main() {
     ? Number(process.env.EMD_MCP_PORT)
     : 4789;
 
+  let initialized = false;
+  const onCapabilitiesChange = () => {
+    if (initialized) {
+      sendJson({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    }
+  };
+
   const bridge = noBridge
     ? {
         call: () => Promise.reject(new Error("Bridge disabled (EMD_MCP_NO_BRIDGE=1)")),
+        activeCapabilities: () => null,
         close: async () => {},
       }
-    : createWsBridge({ port });
+    : createWsBridge({ port, onCapabilitiesChange });
 
   if (!noBridge) {
     try {
@@ -543,17 +587,22 @@ async function main() {
       return;
     }
     const { id, method, params } = msg;
-    if (method === "notifications/initialized" || id === undefined) return;
+    if (method === "notifications/initialized") {
+      initialized = true;
+      return;
+    }
+    if (id === undefined) return;
 
     try {
       if (method === "initialize") {
         const clientProto = params && params.protocolVersion ? String(params.protocolVersion) : PROTOCOL_VERSION;
+        initialized = true;
         sendJson({
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion: clientProto || PROTOCOL_VERSION,
-            capabilities: { tools: {} },
+            capabilities: { tools: { listChanged: true } },
             serverInfo: { name: "emd-mcp", version: "1.0.0" },
           },
         });
@@ -564,7 +613,7 @@ async function main() {
         return;
       }
       if (method === "tools/list") {
-        sendJson({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+        sendJson({ jsonrpc: "2.0", id, result: { tools: visibleTools(bridge) } });
         return;
       }
       if (method === "tools/call") {

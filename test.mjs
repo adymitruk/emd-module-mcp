@@ -13,13 +13,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const serverPath = path.join(__dirname, "server.mjs");
 
-function startMcpClient() {
+function startMcpClient(extraEnv = {}) {
   const proc = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, EMD_MCP_NO_BRIDGE: "1" },
+    env: { ...process.env, EMD_MCP_NO_BRIDGE: "1", ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const rl = readline.createInterface({ input: proc.stdout });
   const pending = new Map();
+  const notifications = [];
   let nextId = 1;
 
   rl.on("line", (line) => {
@@ -30,6 +31,8 @@ function startMcpClient() {
       const { resolve } = pending.get(msg.id);
       pending.delete(msg.id);
       resolve(msg);
+    } else if (msg.id == null && msg.method) {
+      notifications.push(msg);
     }
   });
 
@@ -60,7 +63,7 @@ function startMcpClient() {
     await new Promise((resolve) => proc.once("exit", resolve));
   }
 
-  return { request, notify, close };
+  return { request, notify, notifications, proc, close };
 }
 
 test("MCP stdio server initialize, tools/list, and offline board reports", async () => {
@@ -344,5 +347,94 @@ test("WS bridge dispatches live board RPC actions and reports end-to-end", async
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     await bridge.close();
+  }
+});
+
+test("MCP tools/list gates edit_* and analyze_board on optional live capabilities", async () => {
+  const wsPort = 14891 + Math.floor(Math.random() * 500);
+  const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "0", EMD_MCP_PORT: String(wsPort) });
+  let ws;
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for WS bridge bind")), 5000);
+      client.proc.stderr.on("data", (chunk) => {
+        if (String(chunk).includes(`:${wsPort}`)) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    const init = await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "cap-test", version: "1.0.0" },
+    });
+    assert.equal(init.result.capabilities.tools.listChanged, true);
+    client.notify("notifications/initialized", {});
+
+    ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+
+    // Connect with both edit and analyzer disabled
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        title: "Cap Board",
+        capabilities: { edit: false, analyzer: false, ai: true },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    let listRes = await client.request("tools/list", {});
+    let names = listRes.result.tools.map((t) => t.name);
+    assert.ok(names.includes("get_ast"));
+    assert.ok(!names.includes("edit_add_slice"), "edit_* must be hidden when edit is disabled");
+    assert.ok(!names.includes("analyze_board"), "analyze_board must be hidden when analyzer is disabled");
+
+    // Attempting disabled edit or analyzer call fails cleanly
+    const blockedEdit = await client.request("tools/call", {
+      name: "edit_set_board_title",
+      arguments: { title: "Should Fail" },
+    });
+    assert.equal(blockedEdit.result.isError, true);
+
+    // Enable analyzer only
+    const beforeNotes = client.notifications.length;
+    ws.send(
+      JSON.stringify({
+        type: "capabilities",
+        capabilities: { edit: false, analyzer: true, ai: true },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(
+      client.notifications.slice(beforeNotes).some((n) => n.method === "notifications/tools/list_changed"),
+      "expected tools/list_changed notification"
+    );
+
+    listRes = await client.request("tools/list", {});
+    names = listRes.result.tools.map((t) => t.name);
+    assert.ok(names.includes("analyze_board"));
+    assert.ok(!names.includes("edit_add_slice"));
+
+    // Enable edit too
+    ws.send(
+      JSON.stringify({
+        type: "capabilities",
+        capabilities: { edit: true, analyzer: true, ai: true },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    listRes = await client.request("tools/list", {});
+    names = listRes.result.tools.map((t) => t.name);
+    assert.ok(names.includes("edit_add_slice"));
+    assert.ok(names.includes("analyze_board"));
+  } finally {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+    await client.close();
   }
 });

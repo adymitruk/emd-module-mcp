@@ -3,14 +3,20 @@
   "name": "MCP Bridge",
   "description": "Connect this board to the local EMD MCP server for live inspection and control.",
   "main": "module.js",
-  "dependencies": ["edit"],
+  "dependencies": [],
+  "optionalDependencies": ["edit", "analyzer"],
+  "optionalDependencyEffects": {
+    "edit": "Enables live edit_* MCP tools so Hermes, Antigravity, or other MCP clients can mutate the diagram in real time.",
+    "analyzer": "Enables the analyze_board MCP API so assistants can check the Event Model for Information Correctness violations."
+  },
   "help": {
-    "summary": "Connects the live board (HTML browser or Rust desktop) over WebSocket (ws://127.0.0.1:4789/ws) to AI assistants such as Hermes via modules/mcp/server.mjs.",
+    "summary": "Connects the live board (HTML browser or Rust desktop) over WebSocket (ws://127.0.0.1:4789/ws) to external assistants such as Hermes or Antigravity via modules/mcp/server.mjs.",
     "details": [
-      "Requires the Edit module so assistants can mutate the live diagram while you watch and discuss it.",
-      "Read tools: get_ast, get_board_html, list_workflows, list_slices, list_users, list_services, list_cards, list_joins, get_property_flow, get_view_prefs, get_hover_lock, analyze_board.",
-      "Live edit tools: edit_set_board_title, edit_add_workflow, edit_rename_workflow, edit_add_user, edit_add_service, edit_rename_lane, edit_add_slice, edit_remove_slice, edit_add_card, edit_update_card, edit_remove_card, edit_add_join, edit_set_joins, edit_add_map.",
-      "View & export tools: set_view_prefs, set_hover_lock, focus_locked_instance, open_rmo_replayer, seek_rmo_replayer, scroll_connector_end, export_ast, compile_emd."
+      "Always available tools: get_ast, get_board_html, list_workflows, list_slices, list_users, list_services, list_cards, list_joins, get_property_flow, get_view_prefs, get_hover_lock, set_view_prefs, set_hover_lock, focus_locked_instance, open_rmo_replayer, seek_rmo_replayer, scroll_connector_end, export_ast, compile_emd.",
+      "Optional +Edit: unlocks edit_set_board_title, edit_add_workflow, edit_rename_workflow, edit_add_user, edit_add_service, edit_rename_lane, edit_add_slice, edit_remove_slice, edit_add_card, edit_update_card, edit_remove_card, edit_add_join, edit_set_joins, edit_add_map and notifies clients via notifications/tools/list_changed.",
+      "Optional +Analyzer: unlocks analyze_board to return Information Correctness issues ('No source for this data in the EMD').",
+      "Hermes setup: add emd (`command: node`, `args: [\"/path/to/modules/mcp/server.mjs\"]`) under `mcp_servers` in `~/.hermes/config.yaml` and enable `API_SERVER_ENABLED=true` in `~/.hermes/.env`.",
+      "Antigravity setup: add the same stdio `node modules/mcp/server.mjs` entry under `mcpServers` in your Antigravity `mcp_config.json`."
     ]
   }
 }

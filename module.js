@@ -137,10 +137,34 @@
   }
 
   function requireEdit() {
+    if (typeof host.isEnabled === "function" && !host.isEnabled("edit")) {
+      throw new Error("Edit module is disabled on this board.");
+    }
     const edit = window.emdEdit;
     if (!edit || !edit.session) throw new Error("Edit module is not active.");
     edit.rebindRoot();
     return edit;
+  }
+
+  function currentCapabilities() {
+    const enabled = typeof host.isEnabled === "function" ? (id) => host.isEnabled(id) : () => false;
+    return {
+      edit: enabled("edit") && !!(window.emdEdit && window.emdEdit.session),
+      analyzer: enabled("analyzer") && !!(window.emdAnalyzer && typeof window.emdAnalyzer.analyze === "function"),
+      ai: enabled("ai"),
+    };
+  }
+
+  function sendCapabilities() {
+    if (!session || session.stopped || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      session.ws.send(
+        JSON.stringify({
+          type: "capabilities",
+          capabilities: currentCapabilities(),
+        })
+      );
+    } catch (_) {}
   }
 
   function runEventsEdit(edit, events) {
@@ -193,6 +217,9 @@
       case "scroll_connector_end":
         return api.scrollConnectorEnd(p);
       case "analyze_board": {
+        if (typeof host.isEnabled === "function" && !host.isEnabled("analyzer")) {
+          throw new Error("Analyzer module is disabled on this board.");
+        }
         if (!window.emdAnalyzer || typeof window.emdAnalyzer.analyze !== "function") {
           throw new Error("Analyzer module is not enabled or loaded.");
         }
@@ -635,6 +662,7 @@
             title: document.title,
             url: location.href,
             client: "browser",
+            capabilities: currentCapabilities(),
           })
         );
       } catch (_) {}
@@ -685,7 +713,9 @@
 
   function install() {
     if (session) return;
-    session = { stopped: false, ws: null, timer: 0, delayMs: 1500 };
+    const onModulesChanged = () => sendCapabilities();
+    window.addEventListener("emd:modules-changed", onModulesChanged);
+    session = { stopped: false, ws: null, timer: 0, delayMs: 1500, onModulesChanged };
     connect();
   }
 
@@ -693,6 +723,9 @@
     if (!session) return;
     session.stopped = true;
     if (session.timer) clearTimeout(session.timer);
+    if (session.onModulesChanged) {
+      window.removeEventListener("emd:modules-changed", session.onModulesChanged);
+    }
     if (session.ws) {
       try {
         session.ws.close();

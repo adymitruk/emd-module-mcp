@@ -64,12 +64,37 @@ function decodeFrames(buffer) {
   return { frames, remaining: buffer.subarray(offset) };
 }
 
-export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
+export function createWsBridge({ host = "127.0.0.1", port = 4789, onCapabilitiesChange } = {}) {
   const clients = new Set();
   const pending = new Map();
   let nextRpcId = 1;
   let nextClientId = 1;
   let currentClient = null;
+  let lastCapsKey = "";
+
+  function activeClient() {
+    if (currentClient && !currentClient.socket.destroyed) return currentClient;
+    for (const c of clients) {
+      if (!c.socket.destroyed) return c;
+    }
+    return null;
+  }
+
+  function activeCapabilities() {
+    const client = activeClient();
+    if (!client || !client.meta || !client.meta.capabilities) return null;
+    return client.meta.capabilities;
+  }
+
+  function notifyCapsIfChanged() {
+    const caps = activeCapabilities();
+    const key = caps ? JSON.stringify(caps) : "offline";
+    if (key === lastCapsKey) return;
+    lastCapsKey = key;
+    if (typeof onCapabilitiesChange === "function") {
+      onCapabilitiesChange(caps);
+    }
+  }
 
   const server = http.createServer((req, res) => {
     if (req.url === "/health") {
@@ -170,11 +195,23 @@ export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
           item.reject(new Error("Connected board disconnected"));
         }
       }
+      notifyCapsIfChanged();
     };
 
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   });
+
+  function normalizeCaps(raw) {
+    if (!raw || typeof raw !== "object") {
+      return { edit: true, analyzer: true, ai: false };
+    }
+    return {
+      edit: raw.edit !== false,
+      analyzer: raw.analyzer !== false,
+      ai: raw.ai === true,
+    };
+  }
 
   function handleClientMessage(client, raw) {
     let msg;
@@ -188,7 +225,17 @@ export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
         title: String(msg.title || ""),
         url: String(msg.url || ""),
         client: String(msg.client || "browser"),
+        capabilities: normalizeCaps(msg.capabilities),
       };
+      notifyCapsIfChanged();
+      return;
+    }
+    if (msg && msg.type === "capabilities") {
+      client.meta = {
+        ...(client.meta || {}),
+        capabilities: normalizeCaps(msg.capabilities),
+      };
+      notifyCapsIfChanged();
       return;
     }
     if (msg && msg.id != null && pending.has(msg.id)) {
@@ -201,14 +248,6 @@ export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
         entry.resolve(msg.result);
       }
     }
-  }
-
-  function activeClient() {
-    if (currentClient && !currentClient.socket.destroyed) return currentClient;
-    for (const c of clients) {
-      if (!c.socket.destroyed) return c;
-    }
-    return null;
   }
 
   function call(method, params = {}, timeoutMs = 8000) {
@@ -256,6 +295,7 @@ export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
     start,
     close,
     call,
+    activeCapabilities,
     clientCount: () => clients.size,
     listClients: () => [...clients].map((c) => ({ id: c.id, ...c.meta })),
     address: () => server.address(),
