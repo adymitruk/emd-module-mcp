@@ -70,9 +70,31 @@ Example MCP client config:
 }
 ```
 
-Environment variables:
-- `EMD_MCP_PORT` — WebSocket bridge port (default `4789`)
-- `EMD_MCP_NO_BRIDGE=1` — disable the WebSocket bridge (stdio offline mode only)
+## Architecture: Per-EMD Processes (Work on Multiple EMDs Simultaneously)
+
+Each running EMD project launches its own MCP process rather than a single global daemon:
+
+- When default port `4789` is already in use by another project (e.g., Hermes or a second IDE session), `server.mjs` automatically falls back to a free ephemeral port (`port: 0`) and writes a session descriptor to `~/.config/emd/sessions/emd-<pid>.json` (`wsUrl`, `httpMcpUrl`, `project`), removing it on exit.
+- Target a specific process from either client:
+  - **HTML board**: append `?mcp=ws://127.0.0.1:<port>/ws` (and optional `&mcpToken=<secret>`) to the board URL.
+  - **Rust desktop (`emd-desktop`)**: pass `--mcp-url ws://127.0.0.1:<port>/ws`.
+- Inside one process, both an HTML browser tab and an `emd-desktop` window can connect simultaneously — use `list_boards` and `select_board` (or pass `boardId` to any live tool) to inspect or target a specific window.
+- Every server also exposes **Streamable HTTP** at `POST http://127.0.0.1:<port>/mcp` (run standalone with `node modules/mcp/server.mjs --http --port 4789 --project <name> --token <secret>`).
+
+## Optional Module Capabilities
+
+- **Base (always available)**: `list_boards`, `select_board`, `list_events`, `list_branches`, `get_ast`, `list_*`, `get_property_flow`, view preferences, hover locks, `compile_emd`, MCP Resources (`emd://rules/event-modeling`, `emd://board/current/*`), and Prompts.
+- **`+Edit`** (`optionalDependencies: ["edit"]`): unlocks `edit_*` mutations (with optional `expectedCursor` optimistic concurrency guard), `seek_history`, `fork_branch`, `switch_branch`, `undo`, `redo`, and atomic domain macros (`add_command_slice`, `add_read_model_slice`, `add_processor_unit`).
+- **`+Analyzer`** (`optionalDependencies: ["analyzer"]`): unlocks `analyze_board` for Information Correctness diagnostics.
+- **`+Export`** (`optionalDependencies: ["export"]`): unlocks `export_diagram` (`svg`, `mermaid`, `drawio`, `excalidraw`, `miro_tsv`, `miro_csv`, `lucid_html`).
+
+CLI flags & environment variables:
+- `--port <n>` / `EMD_MCP_PORT` — bind explicit port (default `4789` with automatic free-port fallback when unset)
+- `--http` / `EMD_MCP_HTTP=1` — run foreground Streamable HTTP + WS bridge server
+- `--project <name>` / `EMD_PROJECT` — project label in `/health` and session file
+- `--token <secret>` / `EMD_MCP_TOKEN` — require `Authorization: Bearer <secret>` / `?token=<secret>`
+- `--allow-origin <origins>` / `EMD_MCP_ALLOW_ORIGINS` — comma-separated web origins allowed (e.g. `https://eventmodeling.org`)
+- `--no-bridge` / `EMD_MCP_NO_BRIDGE=1` — disable HTTP/WS bridge (stdio offline mode only)
 
 ## Test
 

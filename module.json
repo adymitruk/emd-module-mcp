@@ -4,10 +4,11 @@
   "description": "Connect this board to the local EMD MCP server for live inspection and control.",
   "main": "module.js",
   "dependencies": [],
-  "optionalDependencies": ["edit", "analyzer"],
+  "optionalDependencies": ["edit", "analyzer", "export"],
   "optionalDependencyEffects": {
-    "edit": "Enables live edit_* MCP tools so Hermes, Antigravity, or other MCP clients can mutate the diagram in real time.",
-    "analyzer": "Enables the analyze_board MCP API so assistants can check the Event Model for Information Correctness violations."
+    "edit": "Enables live edit_*, history/branching, and atomic slice macro MCP tools so Hermes, Antigravity, or other MCP clients can mutate the diagram in real time.",
+    "analyzer": "Enables the analyze_board MCP API so assistants can check the Event Model for Information Correctness violations.",
+    "export": "Enables export_diagram MCP API for Mermaid, SVG, draw.io, Excalidraw, Miro, and Lucidchart output."
   },
   "help": {
     "summary": "Connects the live board (HTML browser or Rust desktop) over WebSocket (ws://127.0.0.1:4789/ws) to external assistants such as Hermes or Antigravity via modules/mcp/server.mjs.",

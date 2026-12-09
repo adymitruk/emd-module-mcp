@@ -9,12 +9,34 @@
 
   let session = null;
 
-  function bridgeUrl() {
+  function queryParams() {
     try {
-      return localStorage.getItem("emd-mcp-url") || "ws://127.0.0.1:4789/ws";
+      return new URLSearchParams(location.search || "");
     } catch (_) {
-      return "ws://127.0.0.1:4789/ws";
+      return new URLSearchParams();
     }
+  }
+
+  function bridgeUrl() {
+    const qp = queryParams();
+    const qUrl = qp.get("mcp");
+    const tok = qp.get("mcpToken");
+    let base = "ws://127.0.0.1:4789/ws";
+    if (qUrl && (qUrl.startsWith("ws://") || qUrl.startsWith("wss://"))) {
+      base = qUrl;
+    } else {
+      try {
+        base = localStorage.getItem("emd-mcp-url") || base;
+      } catch (_) {}
+    }
+    if (tok) {
+      try {
+        const u = new URL(base);
+        u.searchParams.set("token", tok);
+        return u.href;
+      } catch (_) {}
+    }
+    return base;
   }
 
   function notifyBoardChanged() {
@@ -136,13 +158,23 @@
     }
   }
 
-  function requireEdit() {
+  function requireEdit(params) {
     if (typeof host.isEnabled === "function" && !host.isEnabled("edit")) {
       throw new Error("Edit module is disabled on this board.");
     }
     const edit = window.emdEdit;
     if (!edit || !edit.session) throw new Error("Edit module is not active.");
     edit.rebindRoot();
+    if (
+      params &&
+      params.expectedCursor != null &&
+      Number.isFinite(Number(params.expectedCursor)) &&
+      edit.session.cursor !== Number(params.expectedCursor)
+    ) {
+      throw new Error(
+        `Cursor conflict: expectedCursor=${params.expectedCursor}, actual=${edit.session.cursor}.`
+      );
+    }
     return edit;
   }
 
@@ -151,6 +183,7 @@
     return {
       edit: enabled("edit") && !!(window.emdEdit && window.emdEdit.session),
       analyzer: enabled("analyzer") && !!(window.emdAnalyzer && typeof window.emdAnalyzer.analyze === "function"),
+      export: enabled("export") && !!window.emdExport,
       ai: enabled("ai"),
     };
   }
@@ -226,7 +259,7 @@
         return window.emdAnalyzer.analyze();
       }
       case "edit_set_board_title": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const title = String(p.title || "").trim();
         if (!title) throw new Error("title is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
@@ -610,7 +643,7 @@
         return { targetId, sourceIds: srcIds };
       }
       case "edit_add_map": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const slc = Number(p.slc);
         const text = String(p.text || "").trim();
         if (!Number.isFinite(slc) || slc < 1 || !text) {
@@ -618,7 +651,7 @@
         }
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "MapAdded", slc, text }]);
-          return { slc, text };
+          return { slc, text, cursor: edit.session.cursor };
         }
         const cell = edit.session.board.querySelector(`.cell.mba[data-slc="${slc}"]`);
         if (!cell) throw new Error("MBA cell not found for slice " + slc);
@@ -630,6 +663,265 @@
         edit.retileNow();
         notifyBoardChanged();
         return { slc, text };
+      }
+      case "list_events": {
+        const edit = window.emdEdit;
+        const head = edit && typeof edit.currentHead === "function" ? edit.currentHead() : null;
+        const events = head && Array.isArray(head.events) ? head.events : [];
+        const off = Math.max(0, Number(p.offset) || 0);
+        const lim = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : events.length;
+        return {
+          headId: edit && edit.session && edit.session.history ? edit.session.history.headId : "main",
+          cursor: edit && edit.session ? edit.session.cursor : events.length,
+          total: events.length,
+          events: events.slice(off, off + lim),
+        };
+      }
+      case "list_branches": {
+        const edit = window.emdEdit;
+        const hist = edit && edit.session && edit.session.history ? edit.session.history : null;
+        if (!hist) return { headId: "main", cursor: 0, heads: [] };
+        return {
+          headId: hist.headId,
+          cursor: edit.session.cursor,
+          heads: (hist.heads || []).map((h) => ({
+            id: h.id,
+            name: h.name,
+            parentId: h.parentId || null,
+            forkStep: h.forkStep != null ? h.forkStep : null,
+            length: edit.headLength(h),
+          })),
+        };
+      }
+      case "seek_history": {
+        const edit = requireEdit();
+        const cur = edit.currentHead();
+        const maxLen = edit.headLength(cur);
+        const target = Math.max(0, Math.min(Number(p.cursor) || 0, maxLen));
+        edit.showStep(target);
+        notifyBoardChanged();
+        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor, max: maxLen };
+      }
+      case "fork_branch": {
+        const edit = requireEdit();
+        edit.forkHere();
+        const cur = edit.currentHead();
+        if (cur && typeof p.name === "string" && p.name.trim()) {
+          cur.name = p.name.trim();
+          edit.persistHistory();
+          edit.syncHistoryUi();
+        }
+        notifyBoardChanged();
+        return { headId: cur ? cur.id : "", name: cur ? cur.name : "", cursor: edit.session.cursor };
+      }
+      case "switch_branch": {
+        const edit = requireEdit();
+        const headId = String(p.headId || "").trim();
+        if (!headId) throw new Error("headId is required.");
+        edit.switchHead(headId);
+        notifyBoardChanged();
+        return { headId, cursor: edit.session.cursor };
+      }
+      case "undo": {
+        const edit = requireEdit();
+        const cur = edit.currentHead();
+        const next = Math.max(0, (edit.session.cursor || 0) - 1);
+        edit.showStep(next);
+        notifyBoardChanged();
+        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor };
+      }
+      case "redo": {
+        const edit = requireEdit();
+        const cur = edit.currentHead();
+        const maxLen = edit.headLength(cur);
+        const next = Math.min(maxLen, (edit.session.cursor || 0) + 1);
+        edit.showStep(next);
+        notifyBoardChanged();
+        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor };
+      }
+      case "export_diagram": {
+        if (typeof host.isEnabled === "function" && !host.isEnabled("export")) {
+          throw new Error("Export module is disabled on this board.");
+        }
+        if (!window.emdExport) throw new Error("Export module is not loaded.");
+        const fmt = String(p.format || "").toLowerCase();
+        switch (fmt) {
+          case "svg":
+            return { format: "svg", mime: "image/svg+xml", content: window.emdExport.toSvg() };
+          case "mermaid":
+            return { format: "mermaid", mime: "text/plain", content: window.emdExport.toMermaid() };
+          case "drawio":
+            return { format: "drawio", mime: "application/xml", content: window.emdExport.toDrawioXml() };
+          case "excalidraw":
+            return { format: "excalidraw", mime: "application/json", content: window.emdExport.toExcalidrawClipboardJson() };
+          case "miro_tsv":
+            return { format: "miro_tsv", mime: "text/tab-separated-values", content: window.emdExport.toMiroTsv() };
+          case "miro_csv":
+            return { format: "miro_csv", mime: "text/csv", content: window.emdExport.toMiroCsv() };
+          case "lucid_html":
+            return { format: "lucid_html", mime: "text/html", content: window.emdExport.toLucidClipboardHtml() };
+          default:
+            throw new Error("Unsupported export format: " + fmt);
+        }
+      }
+      case "add_command_slice": {
+        const edit = requireEdit(p);
+        if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
+          throw new Error("add_command_slice requires an event-sourced board store.");
+        }
+        const { board, root } = edit.session;
+        const commandTitle = String(p.commandTitle || "").trim();
+        if (!commandTitle) throw new Error("commandTitle is required.");
+        const screenTitle = String(p.screenTitle || commandTitle);
+        const eventTitle = String(p.eventTitle || commandTitle + " Done");
+        const wfls = edit.wflList(board);
+        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
+        const owner = wfls[wflIndex] || null;
+        const insertAt = Number.isFinite(Number(p.at))
+          ? Number(p.at)
+          : owner
+            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
+            : edit.sliceCount(root) + 1;
+        const evs = [];
+        let targetWfl = wflIndex;
+        if (!owner) {
+          targetWfl = 0;
+          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+        }
+        const firstUba = api.listUsers()[0]?.lane || "";
+        const firstLba = api.listServices()[0]?.lane || "";
+        let userLane = p.userLane ? String(p.userLane) : firstUba;
+        if (!userLane) {
+          userLane = "user";
+          evs.push({ type: "UserAdded", name: "User" });
+        }
+        let serviceLane = p.serviceLane ? String(p.serviceLane) : firstLba;
+        if (!serviceLane) {
+          serviceLane = "service";
+          evs.push({ type: "ServiceAdded", name: "Service" });
+        }
+        const props = normalizeProps(p.props);
+        const scrId = edit.uniqueId(board, "scr", screenTitle);
+        const comId = edit.uniqueId(board, "com", commandTitle);
+        const evtId = edit.uniqueId(board, "evt", eventTitle);
+        evs.push(
+          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "com", at: insertAt, autoPlaceholder: false },
+          { type: "CardAdded", id: scrId, slc: insertAt, band: "uba", lane: userLane, kind: "scr", title: screenTitle, props: [], collections: [] },
+          { type: "CardAdded", id: comId, slc: insertAt, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
+          { type: "CardAdded", id: evtId, slc: insertAt, band: "lba", lane: serviceLane, kind: "evt", title: eventTitle, props, collections: [] },
+          { type: "JoinAdded", fromId: scrId, toId: comId },
+          { type: "JoinAdded", fromId: comId, toId: evtId }
+        );
+        runEventsEdit(edit, evs);
+        return { slc: insertAt, scrId, comId, evtId, cursor: edit.session.cursor };
+      }
+      case "add_read_model_slice": {
+        const edit = requireEdit(p);
+        if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
+          throw new Error("add_read_model_slice requires an event-sourced board store.");
+        }
+        const { board, root } = edit.session;
+        const rmoTitle = String(p.rmoTitle || "").trim();
+        if (!rmoTitle) throw new Error("rmoTitle is required.");
+        const wfls = edit.wflList(board);
+        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
+        const owner = wfls[wflIndex] || null;
+        const insertAt = Number.isFinite(Number(p.at))
+          ? Number(p.at)
+          : owner
+            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
+            : edit.sliceCount(root) + 1;
+        const evs = [];
+        let targetWfl = wflIndex;
+        if (!owner) {
+          targetWfl = 0;
+          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+        }
+        const props = normalizeProps(p.props);
+        const rmoId = edit.uniqueId(board, "rmo", rmoTitle);
+        evs.push(
+          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "rmo", at: insertAt, autoPlaceholder: false },
+          { type: "CardAdded", id: rmoId, slc: insertAt, band: "mba", lane: "", kind: "rmo", title: rmoTitle, props, collections: [] }
+        );
+        for (const srcId of Array.isArray(p.sourceEventIds) ? p.sourceEventIds : []) {
+          evs.push({ type: "JoinAdded", fromId: String(srcId), toId: rmoId });
+        }
+        let scrId = null;
+        if (p.screenTitle) {
+          let userLane = p.userLane ? String(p.userLane) : api.listUsers()[0]?.lane || "";
+          if (!userLane) {
+            userLane = "user";
+            evs.push({ type: "UserAdded", name: "User" });
+          }
+          scrId = edit.uniqueId(board, "scr", String(p.screenTitle));
+          evs.push(
+            { type: "CardAdded", id: scrId, slc: insertAt, band: "uba", lane: userLane, kind: "scr", title: String(p.screenTitle), props: [], collections: [] },
+            { type: "JoinAdded", fromId: rmoId, toId: scrId }
+          );
+        }
+        runEventsEdit(edit, evs);
+        return { slc: insertAt, rmoId, scrId, cursor: edit.session.cursor };
+      }
+      case "add_processor_unit": {
+        const edit = requireEdit(p);
+        if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
+          throw new Error("add_processor_unit requires an event-sourced board store.");
+        }
+        const { board, root } = edit.session;
+        const processorTitle = String(p.processorTitle || "").trim();
+        const commandTitle = String(p.commandTitle || "").trim();
+        if (!processorTitle || !commandTitle) throw new Error("processorTitle and commandTitle are required.");
+        const todoTitle = String(p.todoTitle || "Pending " + processorTitle);
+        const eventTitle = String(p.eventTitle || commandTitle + " Done");
+        const wfls = edit.wflList(board);
+        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
+        const owner = wfls[wflIndex] || null;
+        const insertAt = Number.isFinite(Number(p.at))
+          ? Number(p.at)
+          : owner
+            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
+            : edit.sliceCount(root) + 1;
+        const evs = [];
+        let targetWfl = wflIndex;
+        if (!owner) {
+          targetWfl = 0;
+          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+        }
+        let userLane = p.userLane ? String(p.userLane) : api.listUsers()[0]?.lane || "";
+        if (!userLane) {
+          userLane = "system";
+          evs.push({ type: "UserAdded", name: "System" });
+        }
+        let svcLane = p.targetServiceLane ? String(p.targetServiceLane) : api.listServices()[0]?.lane || "";
+        if (!svcLane) {
+          svcLane = "service";
+          evs.push({ type: "ServiceAdded", name: "Service" });
+        }
+        const props = normalizeProps(p.props);
+        const rmoId = edit.uniqueId(board, "rmo", todoTitle);
+        const proLId = edit.uniqueId(board, "pro", processorTitle + "-l");
+        const proRId = edit.uniqueId(board, "pro", processorTitle + "-r");
+        const comId = edit.uniqueId(board, "com", commandTitle);
+        const evtId = edit.uniqueId(board, "evt", eventTitle);
+        evs.push(
+          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "rmo", at: insertAt, autoPlaceholder: false },
+          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "com", at: insertAt + 1, autoPlaceholder: false },
+          { type: "CardAdded", id: rmoId, slc: insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props, collections: [] },
+          { type: "CardAdded", id: proLId, slc: insertAt, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: [], collections: [] },
+          { type: "CardAdded", id: proRId, slc: insertAt + 1, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: [], collections: [] },
+          { type: "CardAdded", id: comId, slc: insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
+          { type: "CardAdded", id: evtId, slc: insertAt + 1, band: "lba", lane: svcLane, kind: "evt", title: eventTitle, props, collections: [] }
+        );
+        for (const srcId of Array.isArray(p.sourceEventIds) ? p.sourceEventIds : []) {
+          evs.push({ type: "JoinAdded", fromId: String(srcId), toId: rmoId });
+        }
+        evs.push(
+          { type: "JoinAdded", fromId: rmoId, toId: proLId },
+          { type: "JoinAdded", fromId: proRId, toId: comId },
+          { type: "JoinAdded", fromId: comId, toId: evtId }
+        );
+        runEventsEdit(edit, evs);
+        return { slc: insertAt, rightSlc: insertAt + 1, rmoId, proLeftId: proLId, proRightId: proRId, comId, evtId, cursor: edit.session.cursor };
       }
       default:
         throw new Error("Unknown MCP bridge method: " + method);
