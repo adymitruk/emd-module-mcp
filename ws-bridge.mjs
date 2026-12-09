@@ -187,6 +187,7 @@ export function createWsBridge({ host = "127.0.0.1", port = 4789 } = {}) {
       client.meta = {
         title: String(msg.title || ""),
         url: String(msg.url || ""),
+        client: String(msg.client || "browser"),
       };
       return;
     }

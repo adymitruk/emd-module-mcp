@@ -88,6 +88,7 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       "get_property_flow",
       "get_view_prefs",
       "get_hover_lock",
+      "analyze_board",
       "export_ast",
       "set_view_prefs",
       "set_hover_lock",
@@ -96,6 +97,20 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       "seek_rmo_replayer",
       "scroll_connector_end",
       "compile_emd",
+      "edit_set_board_title",
+      "edit_add_workflow",
+      "edit_rename_workflow",
+      "edit_add_user",
+      "edit_add_service",
+      "edit_rename_lane",
+      "edit_add_slice",
+      "edit_remove_slice",
+      "edit_add_card",
+      "edit_update_card",
+      "edit_remove_card",
+      "edit_add_join",
+      "edit_set_joins",
+      "edit_add_map",
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool: ${expected}`);
     }
@@ -137,6 +152,14 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
     const slices = JSON.parse(slicesRes.result.content[0].text);
     assert.equal(slices.length, 64);
 
+    const analyzeOffline = await client.request("tools/call", {
+      name: "analyze_board",
+      arguments: { filePath: ch01Path },
+    });
+    const analyzeReport = JSON.parse(analyzeOffline.result.content[0].text);
+    assert.ok(Array.isArray(analyzeReport.issues));
+    assert.ok(typeof analyzeReport.issueCount === "number");
+
     const astRes = await client.request("tools/call", {
       name: "get_ast",
       arguments: { filePath: unconfPath },
@@ -173,13 +196,14 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
         "|---|---|---|---|",
         "| **WFL** | WFL1 Cross-service dispatch | WFL1 | WFL1 |",
         "| **UBA: System (Automation)** | | PRO Auto Dispatch | PRO Auto Dispatch |",
-        "| **MBA** | | RMO Pending Shipments | COM Dispatch Order |",
+        "| **MBA** | COM Pay Order | RMO Pending Shipments | COM Dispatch Order |",
         "| **LBA: Billing** | EVT Order Paid | | |",
         "| **LBA: Fulfillment** | | | EVT Shipment Dispatched |",
         "",
         "**Properties:**",
         "",
         "**SLC1 (COM slice)**",
+        "- COM Pay Order: orderId = O-1",
         "- EVT Order Paid (Billing): orderId = O-1",
         "",
         "**SLC2 (RMO slice)**",
@@ -216,6 +240,14 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       assert.ok(proFlow.nodes.some((n) => n.kind === "COM"));
       assert.ok(proFlow.nodes.some((n) => n.kind === "EVT" && n.title === "Shipment Dispatched"));
       assert.ok(proFlow.edges.length >= 2);
+
+      const proAnalyze = await client.request("tools/call", {
+        name: "analyze_board",
+        arguments: { filePath: proHtmlPath },
+      });
+      const proReport = JSON.parse(proAnalyze.result.content[0].text);
+      assert.equal(proReport.ok, true);
+      assert.equal(proReport.issueCount, 0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -240,6 +272,7 @@ test("WS bridge dispatches live board RPC actions and reports end-to-end", async
     let prefs = { scale: 1, fade: 0.2, tile: 16 };
     let lock = null;
     let replay = { open: false, cardId: null, step: -1, total: 0 };
+    let liveTitle = "Live Test Board";
 
     ws.addEventListener("message", (ev) => {
       const msg = JSON.parse(String(ev.data));
@@ -267,6 +300,13 @@ test("WS bridge dispatches live board RPC actions and reports end-to-end", async
         result = replay;
       } else if (msg.method === "scroll_connector_end") {
         result = { scrolled: true, cardId: msg.params.cardId };
+      } else if (msg.method === "edit_set_board_title") {
+        liveTitle = msg.params.title;
+        result = { title: liveTitle };
+      } else if (msg.method === "edit_update_card") {
+        result = { cardId: msg.params.cardId, updatedEvents: 2 };
+      } else if (msg.method === "analyze_board") {
+        result = { ok: true, issueCount: 0, issues: [] };
       }
       ws.send(JSON.stringify({ id: msg.id, result }));
     });
@@ -290,6 +330,17 @@ test("WS bridge dispatches live board RPC actions and reports end-to-end", async
 
     const scr = await bridge.call("scroll_connector_end", { cardId: "evt-1" });
     assert.equal(scr.scrolled, true);
+
+    const renamed = await bridge.call("edit_set_board_title", { title: "Hermes Live EMD" });
+    assert.equal(renamed.title, "Hermes Live EMD");
+    const updatedCard = await bridge.call("edit_update_card", {
+      cardId: "evt-1",
+      title: "Payment Captured",
+      props: [{ name: "amount", value: "$5" }],
+    });
+    assert.equal(updatedCard.cardId, "evt-1");
+    const analyzed = await bridge.call("analyze_board", {});
+    assert.equal(analyzed.ok, true);
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     await bridge.close();

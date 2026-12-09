@@ -24,7 +24,10 @@ import { createWsBridge } from "./ws-bridge.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const require = createRequire(import.meta.url);
-const { compileHtml } = require(path.join(repoRoot, "diagram", "compile.js"));
+const { compileHtml, emdToEvents } = require(path.join(repoRoot, "diagram", "compile.js"));
+const builder = require(path.join(repoRoot, "diagram", "builder.js"));
+const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
+const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -136,6 +139,16 @@ const TOOLS = [
     description: "Return the active hover lock state from the connected live board, or null.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "analyze_board",
+    description: "Run Information Correctness analysis to find values or connectors with no source in the EMD.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Optional path to .emd, .emd.html, or EMD.md file for offline analysis." },
+      },
+    },
+  },
   // Actions
   {
     name: "export_ast",
@@ -154,9 +167,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        theme: { type: "string", enum: ["system", "light", "dark"] },
         scale: { type: "number" },
         fade: { type: "number" },
         tile: { type: "number" },
+        usrSpace: { type: "number" },
+        mergedConnectors: { type: "boolean" },
         hoverDelay: { type: "number" },
         hoverConnectors: { type: "boolean" },
         hoverValues: { type: "boolean" },
@@ -239,7 +255,16 @@ const TOOLS = [
       },
     },
   },
-  // Live edit actions
+  // Live edit actions (require modules/edit)
+  {
+    name: "edit_set_board_title",
+    description: "Set the board title on the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: { title: { type: "string" } },
+      required: ["title"],
+    },
+  },
   {
     name: "edit_add_workflow",
     description: "Start a new workflow on the connected live board (requires modules/edit).",
@@ -251,8 +276,51 @@ const TOOLS = [
     },
   },
   {
+    name: "edit_rename_workflow",
+    description: "Rename an existing workflow goal on the connected live board (0-based wflIndex).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        wflIndex: { type: "number" },
+        goal: { type: "string" },
+      },
+      required: ["wflIndex", "goal"],
+    },
+  },
+  {
+    name: "edit_add_user",
+    description: "Add a UBA actor/user swim lane to the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "edit_add_service",
+    description: "Add an LBA service swim lane to the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "edit_rename_lane",
+    description: "Rename a USR or SVC swim lane on the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        band: { type: "string", enum: ["usr", "svc"] },
+        lane: { type: "string" },
+        name: { type: "string" },
+      },
+      required: ["band", "lane", "name"],
+    },
+  },
+  {
     name: "edit_add_slice",
-    description: "Insert and optionally populate a slice (COM/RMO/NAV/ERR/PRO) on the connected live board. PRO creates a locked 2-slice split-gear unit (RMO TODO -> PRO -> COM -> EVT).",
+    description: "Insert and optionally populate a slice (COM/RMO/NAV/ERR/PRO) on the connected live board. COM auto-creates COM+EVT; PRO creates a locked 2-slice split-gear unit (RMO TODO -> PRO -> COM -> EVT).",
     inputSchema: {
       type: "object",
       properties: {
@@ -260,6 +328,85 @@ const TOOLS = [
         wflIndex: { type: "number" },
         type: { type: "string", description: "com, rmo, nav, err, or pro" },
       },
+    },
+  },
+  {
+    name: "edit_remove_slice",
+    description: "Remove a slice (1-based slc) from the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: { slc: { type: "number" } },
+      required: ["slc"],
+    },
+  },
+  {
+    name: "edit_add_card",
+    description: "Add a SCR, PRO, COM, RMO, EVT, or ERR card to a slice on the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slc: { type: "number" },
+        band: { type: "string", enum: ["uba", "mba", "lba"] },
+        lane: { type: "string", description: "USR lane key for UBA or SVC lane key for LBA" },
+        kind: { type: "string", enum: ["scr", "pro", "com", "rmo", "evt", "err"] },
+        title: { type: "string" },
+        id: { type: "string" },
+        props: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        collections: { type: "array", items: { type: "object" } },
+        wire: { type: "object" },
+      },
+      required: ["slc", "kind", "title"],
+    },
+  },
+  {
+    name: "edit_update_card",
+    description: "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, update props/collections, or update screen wireframe.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cardId: { type: "string" },
+        title: { type: "string" },
+        lane: { type: "string" },
+        props: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        collections: { type: "array", items: { type: "object" } },
+        wire: { type: "object" },
+      },
+      required: ["cardId"],
+    },
+  },
+  {
+    name: "edit_remove_card",
+    description: "Remove an existing card by id from the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: { cardId: { type: "string" } },
+      required: ["cardId"],
+    },
+  },
+  {
+    name: "edit_add_join",
+    description: "Add a directional join connector from one card to a later card on the connected live board.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fromId: { type: "string" },
+        toId: { type: "string" },
+      },
+      required: ["fromId", "toId"],
     },
   },
   {
@@ -272,6 +419,18 @@ const TOOLS = [
         sourceIds: { type: "array", items: { type: "string" } },
       },
       required: ["targetId", "sourceIds"],
+    },
+  },
+  {
+    name: "edit_add_map",
+    description: "Add or update a MAP property-translation note on a slice (e.g. 'Signup Url: signupToken → signupUrl').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slc: { type: "number" },
+        text: { type: "string" },
+      },
+      required: ["slc", "text"],
     },
   },
 ];
@@ -322,6 +481,27 @@ async function handleToolCall(name, args, bridge) {
     if (name === "list_cards") return textResult(listCards(html, p));
     if (name === "list_joins") return textResult(listJoins(html));
     if (name === "get_property_flow") return textResult(getPropertyFlow(html, p));
+    if (name === "analyze_board") {
+      if (!analyzerCore) throw new Error("Analyzer core module is not available.");
+      let events = null;
+      if (String(p.filePath).toLowerCase().endsWith(".md")) {
+        events = emdToEvents(html);
+      } else {
+        const m = html.match(/<script[^>]*id=["']emd-events["'][^>]*>([\s\S]*?)<\/script>/i);
+        if (m) {
+          try {
+            const parsed = JSON.parse(m[1].trim());
+            if (Array.isArray(parsed) && parsed.length) events = parsed;
+          } catch (_) {}
+        }
+        if (!events) {
+          events = emdToEvents(getAst(html));
+        }
+      }
+      const state = builder.projectEvents(events);
+      const report = analyzerCore.analyzeState(analyzerCore.stateToAnalyzerInput(state));
+      return textResult(report);
+    }
     throw new Error(`Tool ${name} requires a live connected board (filePath not supported).`);
   }
 
