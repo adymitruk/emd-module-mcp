@@ -239,7 +239,7 @@ export function createWsBridge({
       id: numId,
       boardId: `board-${numId}`,
       socket,
-      meta: { title: "", url: "", client: "browser", capabilities: { edit: true, analyzer: true, export: true, ai: false } },
+      meta: { title: "", url: "", client: "browser", capabilities: { edit: true, analyzer: true, ai: false } },
       buf: Buffer.alloc(0),
       fragments: [],
       fragOpcode: 0,
@@ -316,12 +316,11 @@ export function createWsBridge({
 
   function normalizeCaps(raw) {
     if (!raw || typeof raw !== "object") {
-      return { edit: true, analyzer: true, export: true, ai: false };
+      return { edit: true, analyzer: true, ai: false };
     }
     return {
       edit: raw.edit !== false,
       analyzer: raw.analyzer !== false,
-      export: raw.export !== false,
       ai: raw.ai === true,
     };
   }

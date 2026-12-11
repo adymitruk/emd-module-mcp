@@ -183,7 +183,6 @@
     return {
       edit: enabled("edit") && !!(window.emdEdit && window.emdEdit.session),
       analyzer: enabled("analyzer") && !!(window.emdAnalyzer && typeof window.emdAnalyzer.analyze === "function"),
-      export: enabled("export") && !!window.emdExport,
       ai: enabled("ai"),
     };
   }
@@ -738,31 +737,6 @@
         edit.showStep(next);
         notifyBoardChanged();
         return { headId: cur ? cur.id : "main", cursor: edit.session.cursor };
-      }
-      case "export_diagram": {
-        if (typeof host.isEnabled === "function" && !host.isEnabled("export")) {
-          throw new Error("Export module is disabled on this board.");
-        }
-        if (!window.emdExport) throw new Error("Export module is not loaded.");
-        const fmt = String(p.format || "").toLowerCase();
-        switch (fmt) {
-          case "svg":
-            return { format: "svg", mime: "image/svg+xml", content: window.emdExport.toSvg() };
-          case "mermaid":
-            return { format: "mermaid", mime: "text/plain", content: window.emdExport.toMermaid() };
-          case "drawio":
-            return { format: "drawio", mime: "application/xml", content: window.emdExport.toDrawioXml() };
-          case "excalidraw":
-            return { format: "excalidraw", mime: "application/json", content: window.emdExport.toExcalidrawClipboardJson() };
-          case "miro_tsv":
-            return { format: "miro_tsv", mime: "text/tab-separated-values", content: window.emdExport.toMiroTsv() };
-          case "miro_csv":
-            return { format: "miro_csv", mime: "text/csv", content: window.emdExport.toMiroCsv() };
-          case "lucid_html":
-            return { format: "lucid_html", mime: "text/html", content: window.emdExport.toLucidClipboardHtml() };
-          default:
-            throw new Error("Unsupported export format: " + fmt);
-        }
       }
       case "add_command_slice": {
         const edit = requireEdit(p);

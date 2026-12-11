@@ -86,7 +86,6 @@ Each running EMD project launches its own MCP process rather than a single globa
 - **Base (always available)**: `list_boards`, `select_board`, `list_events`, `list_branches`, `get_ast`, `list_*`, `get_property_flow`, view preferences, hover locks, `compile_emd`, MCP Resources (`emd://rules/event-modeling`, `emd://board/current/*`), and Prompts.
 - **`+Edit`** (`optionalDependencies: ["edit"]`): unlocks `edit_*` mutations (with optional `expectedCursor` optimistic concurrency guard), `seek_history`, `fork_branch`, `switch_branch`, `undo`, `redo`, and atomic domain macros (`add_command_slice`, `add_read_model_slice`, `add_processor_unit`).
 - **`+Analyzer`** (`optionalDependencies: ["analyzer"]`): unlocks `analyze_board` for Information Correctness diagnostics.
-- **`+Export`** (`optionalDependencies: ["export"]`): unlocks `export_diagram` (`svg`, `mermaid`, `drawio`, `excalidraw`, `miro_tsv`, `miro_csv`, `lucid_html`).
 
 CLI flags & environment variables:
 - `--port <n>` / `EMD_MCP_PORT` — bind explicit port (default `4789` with automatic free-port fallback when unset)

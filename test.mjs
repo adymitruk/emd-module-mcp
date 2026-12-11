@@ -123,13 +123,13 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       "switch_branch",
       "undo",
       "redo",
-      "export_diagram",
       "add_command_slice",
       "add_read_model_slice",
       "add_processor_unit",
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool: ${expected}`);
     }
+    assert.ok(!toolNames.includes("export_diagram"), "MCP should not depend on or expose export_diagram");
 
     const ch01Path = path.join(repoRoot, "projects", "illustrations", "chapter01.emd.html");
     const wflRes = await client.request("tools/call", {
@@ -166,7 +166,7 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       arguments: { filePath: unconfPath },
     });
     const slices = JSON.parse(slicesRes.result.content[0].text);
-    assert.equal(slices.length, 67);
+    assert.equal(slices.length, 72);
 
     const analyzeOffline = await client.request("tools/call", {
       name: "analyze_board",
@@ -392,12 +392,12 @@ test("MCP tools/list gates edit_* and analyze_board on optional live capabilitie
       ws.addEventListener("error", reject, { once: true });
     });
 
-    // Connect with edit, analyzer, and export disabled
+    // Connect with edit and analyzer disabled
     ws.send(
       JSON.stringify({
         type: "hello",
         title: "Cap Board",
-        capabilities: { edit: false, analyzer: false, export: false, ai: true },
+        capabilities: { edit: false, analyzer: false, ai: true },
       })
     );
     await new Promise((r) => setTimeout(r, 80));
@@ -407,7 +407,7 @@ test("MCP tools/list gates edit_* and analyze_board on optional live capabilitie
     assert.ok(names.includes("get_ast"));
     assert.ok(!names.includes("edit_add_slice"), "edit_* must be hidden when edit is disabled");
     assert.ok(!names.includes("analyze_board"), "analyze_board must be hidden when analyzer is disabled");
-    assert.ok(!names.includes("export_diagram"), "export_diagram must be hidden when export is disabled");
+    assert.ok(!names.includes("export_diagram"), "export_diagram must not be present");
 
     // Attempting disabled edit or analyzer call fails cleanly
     const blockedEdit = await client.request("tools/call", {
@@ -421,7 +421,7 @@ test("MCP tools/list gates edit_* and analyze_board on optional live capabilitie
     ws.send(
       JSON.stringify({
         type: "capabilities",
-        capabilities: { edit: false, analyzer: true, export: true, ai: true },
+        capabilities: { edit: false, analyzer: true, ai: true },
       })
     );
     await new Promise((r) => setTimeout(r, 80));
@@ -433,14 +433,13 @@ test("MCP tools/list gates edit_* and analyze_board on optional live capabilitie
     listRes = await client.request("tools/list", {});
     names = listRes.result.tools.map((t) => t.name);
     assert.ok(names.includes("analyze_board"));
-    assert.ok(names.includes("export_diagram"));
     assert.ok(!names.includes("edit_add_slice"));
 
     // Enable edit too
     ws.send(
       JSON.stringify({
         type: "capabilities",
-        capabilities: { edit: true, analyzer: true, export: true, ai: true },
+        capabilities: { edit: true, analyzer: true, ai: true },
       })
     );
     await new Promise((r) => setTimeout(r, 80));
@@ -497,8 +496,8 @@ test("Per-EMD process supports Streamable HTTP /mcp, multi-board routing, resour
       }),
     ]);
 
-    ws1.send(JSON.stringify({ type: "hello", title: "Alpha Browser", client: "browser", capabilities: { edit: true, analyzer: true, export: true } }));
-    ws2.send(JSON.stringify({ type: "hello", title: "Alpha Desktop", client: "emd-desktop", capabilities: { edit: true, analyzer: true, export: true } }));
+    ws1.send(JSON.stringify({ type: "hello", title: "Alpha Browser", client: "browser", capabilities: { edit: true, analyzer: true } }));
+    ws2.send(JSON.stringify({ type: "hello", title: "Alpha Desktop", client: "emd-desktop", capabilities: { edit: true, analyzer: true } }));
 
     ws1.addEventListener("message", (ev) => {
       const m = JSON.parse(String(ev.data));
@@ -567,16 +566,6 @@ test("Per-EMD process supports Streamable HTTP /mcp, multi-board routing, resour
     assert.ok(promptList.result.prompts.some((p) => p.name === "audit-information-correctness"));
     const promptGet = await postMcp("prompts/get", { name: "design-cross-service-processor", arguments: { fromService: "Billing", toService: "Shipping" } });
     assert.match(promptGet.result.messages[0].content.text, /Billing/);
-
-    // Offline export_diagram test
-    const ch01Path = path.join(repoRoot, "projects", "illustrations", "chapter01.emd.html");
-    const expRes = await postMcp("tools/call", {
-      name: "export_diagram",
-      arguments: { format: "mermaid", filePath: ch01Path },
-    });
-    const expJson = JSON.parse(expRes.result.content[0].text);
-    assert.equal(expJson.format, "mermaid");
-    assert.match(expJson.content, /flowchart/);
   } finally {
     if (ws1 && ws1.readyState === WebSocket.OPEN) ws1.close();
     if (ws2 && ws2.readyState === WebSocket.OPEN) ws2.close();

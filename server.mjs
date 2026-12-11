@@ -29,12 +29,7 @@ const { compileHtml, emdToEvents } = require(path.join(repoRoot, "diagram", "com
 const builder = require(path.join(repoRoot, "diagram", "builder.js"));
 const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
 const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
-const exportModelPath = path.join(repoRoot, "modules", "export", "model.js");
-const exportExportersPath = path.join(repoRoot, "modules", "export", "exporters.js");
-const exportModel = fs.existsSync(exportModelPath) ? require(exportModelPath) : null;
-const exportExporters = fs.existsSync(exportExportersPath) ? require(exportExportersPath) : null;
 const hasEditOnDisk = fs.existsSync(path.join(repoRoot, "modules", "edit", "module.json"));
-const hasExportOnDisk = !!(exportModel && exportExporters);
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -191,23 +186,6 @@ const TOOLS = [
         filePath: { type: "string", description: "Optional path to .emd, .emd.html, or EMD.md file for offline analysis." },
         boardId: { type: "string" },
       },
-    },
-  },
-  {
-    name: "export_diagram",
-    requiresCapability: "export",
-    description: "Export the Event Model Diagram to svg, mermaid, drawio, excalidraw, miro_tsv, miro_csv, or lucid_html.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        format: {
-          type: "string",
-          enum: ["svg", "mermaid", "drawio", "excalidraw", "miro_tsv", "miro_csv", "lucid_html"],
-        },
-        filePath: { type: "string" },
-        boardId: { type: "string" },
-      },
-      required: ["format"],
     },
   },
   // Actions
@@ -656,7 +634,6 @@ function visibleTools(bridge) {
     if (!caps) {
       if (t.requiresCapability === "analyzer") return !!analyzerCore;
       if (t.requiresCapability === "edit") return hasEditOnDisk;
-      if (t.requiresCapability === "export") return hasExportOnDisk;
       return false;
     }
     return caps[t.requiresCapability] === true;
@@ -675,35 +652,6 @@ function eventsFromBoardFile(filePath, content) {
     } catch (_) {}
   }
   return emdToEvents(getAst(content));
-}
-
-function exportStateInFormat(state, format) {
-  if (!exportModel || !exportExporters) {
-    throw new Error("Export module helpers are not available on disk.");
-  }
-  const model = exportModel.extractModel(state);
-  switch (String(format || "").toLowerCase()) {
-    case "svg":
-      return { format: "svg", mime: "image/svg+xml", content: exportExporters.toSvg(model) };
-    case "mermaid":
-      return { format: "mermaid", mime: "text/plain", content: exportExporters.toMermaid(model) };
-    case "drawio":
-      return { format: "drawio", mime: "application/xml", content: exportExporters.toDrawioXml(model) };
-    case "excalidraw":
-      return {
-        format: "excalidraw",
-        mime: "application/json",
-        content: exportExporters.toExcalidrawClipboardJson(model),
-      };
-    case "miro_tsv":
-      return { format: "miro_tsv", mime: "text/tab-separated-values", content: exportExporters.toMiroTsv(model) };
-    case "miro_csv":
-      return { format: "miro_csv", mime: "text/csv", content: exportExporters.toMiroCsv(model) };
-    case "lucid_html":
-      return { format: "lucid_html", mime: "text/html", content: exportExporters.toLucidClipboardHtml(model) };
-    default:
-      throw new Error(`Unsupported export format: ${format}`);
-  }
 }
 
 const RESOURCES = [
@@ -890,11 +838,6 @@ async function handleToolCall(name, args, bridge) {
       const state = builder.projectEvents(events);
       const report = analyzerCore.analyzeState(analyzerCore.stateToAnalyzerInput(state));
       return textResult(report);
-    }
-    if (name === "export_diagram") {
-      const events = eventsFromBoardFile(p.filePath, content);
-      const state = builder.projectEvents(events);
-      return textResult(exportStateInFormat(state, p.format));
     }
     throw new Error(`Tool ${name} requires a live connected board (filePath not supported).`);
   }
