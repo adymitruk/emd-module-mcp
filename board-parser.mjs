@@ -186,7 +186,10 @@ function cleanText(node) {
 }
 
 function cardTitle(article) {
-  const h2 = childEls(article).find((c) => c.tag === "h2");
+  const head = childEls(article).find((c) => hasClass(c, "pro-card-head"));
+  const h2 =
+    childEls(article).find((c) => c.tag === "h2") ||
+    (head && childEls(head).find((c) => c.tag === "h2"));
   if (!h2) return "";
   // Ignore embedded button/edit chrome inside h2
   const parts = [];
@@ -1143,7 +1146,9 @@ export function getAst(html) {
       out.push("**SLC" + s + " (" + kindLbl + ")**");
       ubaBySlc[s].forEach((a) => {
         const who = a._usr ? " (" + a._usr.replace(/\s*\(.*$/, "").trim() + ")" : "";
-        out.push("- " + kindOf(a).toUpperCase() + " " + cardTitle(a) + who);
+        const pairs = kindOf(a) === "pro" ? propPairs(a) : [];
+        const propTail = pairs.length ? ": " + pairs.map((p) => p.name + (p.value ? " = " + p.value : "")).join(", ") : "";
+        out.push("- " + kindOf(a).toUpperCase() + " " + cardTitle(a) + who + propTail);
       });
       mbaBySlc[s].forEach((a) => {
         out.push(cardLine(kindOf(a), a, kindOf(a) === "rmo" ? svcs[0] || "" : ""));
