@@ -25,7 +25,9 @@ import { createWsBridge } from "./ws-bridge.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const require = createRequire(import.meta.url);
-const { compileHtml, emdToEvents } = require(path.join(repoRoot, "diagram", "compile.js"));
+const { compileHtml, emdToEvents, renderEventsBoardHtml } = require(
+  path.join(repoRoot, "diagram", "compile.js")
+);
 const builder = require(path.join(repoRoot, "diagram", "builder.js"));
 const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
 const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
@@ -56,8 +58,22 @@ const TOOLS = [
       type: "object",
       properties: {
         boardId: { type: "string" },
+        filePath: { type: "string" },
         offset: { type: "number" },
         limit: { type: "number" },
+        waitForCursor: { type: "number", description: "Wait up to 2s until live board cursor reaches this value." },
+      },
+    },
+  },
+  {
+    name: "export_events",
+    description: "Export the append-only event log up to the active cursor (live board or offline filePath).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        boardId: { type: "string" },
+        filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
@@ -72,11 +88,13 @@ const TOOLS = [
   // Reports
   {
     name: "get_ast",
-    description: "Return full EMD.md AST for a board (live connected board or offline filePath).",
+    description: "Return full EMD.md AST with hierarchical SLC<W>.<S> numbering for a board (live connected board or offline filePath).",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string", description: "Optional path to .emd or .emd.html file for offline inspection." },
+        waitForCursor: { type: "number", description: "Wait up to 2s until live board cursor reaches this value before reading." },
       },
     },
   },
@@ -86,27 +104,33 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
   {
     name: "list_workflows",
-    description: "List WFL goals and slice ranges.",
+    description: "List WFL goals and slice ranges (0-based index corresponds to wflIndex, labels show SLC<W>.<S>).",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
   {
     name: "list_slices",
-    description: "List slices with type (COM / RMO / NAV), ERR flag, and workflow number.",
+    description: "List slices with type (COM / RMO / NAV), ERR flag, workflow number, and SLC<W>.<S> label.",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
@@ -116,7 +140,9 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
@@ -126,31 +152,37 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
   {
     name: "list_cards",
-    description: "List SCR / PRO / COM / RMO / EVT / ERR cards with optional filters.",
+    description: "List SCR / PRO / COM / RMO / EVT / ERR cards with optional filters and slcLabel (e.g. '1.2').",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
         kind: { type: "string", description: "SCR, PRO, COM, RMO, EVT, or ERR" },
-        slc: { type: "number", description: "1-based slice index" },
+        slc: { type: "number", description: "1-based flat slice index" },
         lane: { type: "string", description: "Lane key" },
         title: { type: "string", description: "Case-insensitive title substring" },
+        waitForCursor: { type: "number" },
       },
     },
   },
   {
     name: "list_joins",
-    description: "List data-joins pairs with card titles, slice indices, and connector band.",
+    description: "List cross-slice canonical data-joins pairs (EVT->RMO, RMO->SCR, ERR->SCR) with card titles and slice indices.",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
@@ -160,31 +192,35 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string" },
         filePath: { type: "string" },
         prop: { type: "string", description: "Optional property name filter" },
         cardId: { type: "string", description: "Optional card id filter" },
+        waitForCursor: { type: "number" },
       },
     },
   },
   {
     name: "get_view_prefs",
     description: "Return current Settings preferences from the connected live board.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: { boardId: { type: "string" } } },
   },
   {
     name: "get_hover_lock",
     description: "Return the active hover lock state from the connected live board, or null.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: { boardId: { type: "string" } } },
   },
   {
     name: "analyze_board",
     requiresCapability: "analyzer",
-    description: "Run Information Correctness analysis to find values or connectors with no source in the EMD.",
+    description:
+      "Run Information Correctness analysis to find unsourced values or invalid joins (issue kinds: unsourced-com-value, unsourced-rmo-value, unsourced-evt-value, unsourced-scr-value, backward-join, non-canonical-join, multi-svc-rmo, missing-evt-after-com). See MCP resource emd://rules/event-modeling for full Event Modeling rules.",
     inputSchema: {
       type: "object",
       properties: {
         filePath: { type: "string", description: "Optional path to .emd, .emd.html, or EMD.md file for offline analysis." },
         boardId: { type: "string" },
+        waitForCursor: { type: "number" },
       },
     },
   },
@@ -280,10 +316,43 @@ const TOOLS = [
       },
     },
   },
-  // Compiler
+  // Board creation, compiler & persistence
+  {
+    name: "create_board",
+    description:
+      "Create a fresh pure-events .emd.html board on disk seeded with an initial #emd-events JSON log (BoardTitleSet plus optional users, services, workflows). When opened with edit enabled, atomic macros (add_command_slice, add_read_model_slice, add_processor_unit) and history branches work immediately.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Output .emd.html path." },
+        title: { type: "string", description: "Board title (default 'Untitled EMD')." },
+        users: { type: "array", items: { type: "string" }, description: "Optional initial USR lane names." },
+        services: { type: "array", items: { type: "string" }, description: "Optional initial SVC lane names." },
+        workflows: { type: "array", items: { type: "string" }, description: "Optional initial WFL goals (in order: wflIndex 0, 1, ...)." },
+        diagramBase: { type: "string", description: "Relative or URL prefix to diagram/ assets (default '../../diagram/')." },
+      },
+      required: ["filePath"],
+    },
+  },
+  {
+    name: "save_board",
+    description:
+      "Save the connected live board back to a standalone pure-events .emd.html file (renders HTML plus embeds the current <script id='emd-events'> JSON stream).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Destination .emd.html file path." },
+        boardId: { type: "string" },
+        diagramBase: { type: "string" },
+        waitForCursor: { type: "number" },
+      },
+      required: ["filePath"],
+    },
+  },
   {
     name: "compile_emd",
-    description: "Compile an EMD.md markdown string or file into a standalone .emd.html board.",
+    description:
+      "Compile an EMD.md markdown string or file into a standalone .emd.html board. NOTE: By default (embedEvents=false) this produces a snapshot board where pure-events macros (add_command_slice, etc.) are unavailable; pass embedEvents: true to embed the #emd-events stream for full pure-events macro editing and history.",
     inputSchema: {
       type: "object",
       properties: {
@@ -291,6 +360,10 @@ const TOOLS = [
         emdPath: { type: "string" },
         outputPath: { type: "string" },
         diagramBase: { type: "string" },
+        embedEvents: {
+          type: "boolean",
+          description: "Default false (snapshot). Set true to embed #emd-events JSON log so atomic macros work on the compiled board.",
+        },
       },
     },
   },
@@ -298,21 +371,23 @@ const TOOLS = [
   {
     name: "edit_set_board_title",
     requiresCapability: "edit",
-    description: "Set the board title on the connected live board.",
+    description: "Set the board title on the connected live board. Returns appliedCursor.",
     inputSchema: {
       type: "object",
-      properties: { title: { type: "string" } },
+      properties: { title: { type: "string" }, expectedCursor: { type: "number" } },
       required: ["title"],
     },
   },
   {
     name: "edit_add_workflow",
     requiresCapability: "edit",
-    description: "Start a new workflow on the connected live board (requires modules/edit).",
+    description:
+      "Append a new workflow goal (returns 0-based wflIndex and appliedCursor). Safe to call multiple times before or between add_command_slice / add_read_model_slice / add_processor_unit calls — empty workflows resolve cleanly without overlap or duplicate 'New workflow' creation.",
     inputSchema: {
       type: "object",
       properties: {
         goal: { type: "string" },
+        expectedCursor: { type: "number" },
       },
     },
   },
@@ -440,7 +515,7 @@ const TOOLS = [
   {
     name: "edit_remove_card",
     requiresCapability: "edit",
-    description: "Remove an existing card by id from the connected live board.",
+    description: "Remove an existing card by cardId from the connected live board.",
     inputSchema: {
       type: "object",
       properties: { cardId: { type: "string" } },
@@ -450,12 +525,14 @@ const TOOLS = [
   {
     name: "edit_add_join",
     requiresCapability: "edit",
-    description: "Add a directional join connector from one card to a later card on the connected live board.",
+    description:
+      "Add ONE canonical cross-slice join connector strictly left -> right (from.slc < to.slc). Only EVT->RMO, RMO->SCR, and ERR->SCR are valid (within-slice SCR->COM, COM->EVT, RMO->SCR, RMO->PRO, PRO->COM edges are implicit and rejected). Enforces single-SVC EVTs per RMO. Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
         fromId: { type: "string" },
         toId: { type: "string" },
+        expectedCursor: { type: "number" },
       },
       required: ["fromId", "toId"],
     },
@@ -463,12 +540,14 @@ const TOOLS = [
   {
     name: "edit_set_joins",
     requiresCapability: "edit",
-    description: "Set EVT→RMO or RMO/ERR→SCR joins on a target card on the connected live board (enforces single-SVC EVTs per RMO; use a PRO unit to cross services).",
+    description:
+      "Replace all incoming connectors on a target RMO or SCR strictly left -> right (from.slc < to.slc). Only EVT->RMO (single-SVC EVTs only; use a PRO unit to cross services) and RMO/ERR->SCR across slices are allowed. Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
         targetId: { type: "string" },
         sourceIds: { type: "array", items: { type: "string" } },
+        expectedCursor: { type: "number" },
       },
       required: ["targetId", "sourceIds"],
     },
@@ -532,12 +611,16 @@ const TOOLS = [
   {
     name: "add_command_slice",
     requiresCapability: "edit",
-    description: "Atomically append/insert one complete COM slice (SCR -> COM -> EVT) in a single event transaction.",
+    description:
+      "Atomically append/insert one complete COM slice (SCR + COM + EVT) in a single event transaction. Requires a pure-events board (created with create_board or compile_emd({embedEvents:true})). Invariants: (1) If wflIndex is provided, it MUST be within 0..wfls.length-1 (out-of-range throws an error; use edit_add_workflow first). (2) Omit `at` to append to the selected workflow automatically without collision; if `at` is given, it inserts at 1-based slice position `at` (and throws when `strict: true` and `at <= sliceCount` unless `insert: true`). (3) Within-slice SCR->COM->EVT connections are implicit and NO redundant JoinAdded events are stored. Returns { slc, slcLabel, scrId, comId, evtId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
-        wflIndex: { type: "number" },
-        at: { type: "number" },
+        wflIndex: { type: "number", description: "0-based workflow index; must exist." },
+        workflowGoal: { type: "string", description: "Used only if the board currently has 0 workflows." },
+        at: { type: "number", description: "Optional 1-based flat slice index." },
+        strict: { type: "boolean", description: "If true, reject an occupied `at` unless `insert: true` is passed." },
+        insert: { type: "boolean", description: "Allow inserting before existing slices when `strict: true`." },
         userLane: { type: "string" },
         screenTitle: { type: "string" },
         commandTitle: { type: "string" },
@@ -551,6 +634,16 @@ const TOOLS = [
             required: ["name"],
           },
         },
+        screenFields: {
+          type: "array",
+          description: "Optional wireframe fields on the SCR ({ name, value, kind?, caption?, dataClass? }).",
+          items: { type: "object" },
+        },
+        screenAreas: { type: "array", items: { type: "object" } },
+        wire: { type: "object" },
+        collections: { type: "array", items: { type: "object" } },
+        maps: { type: "array", items: { type: "string" } },
+        gwt: { type: "array", description: "Optional Given/When/Then test cards.", items: { type: "object" } },
         expectedCursor: { type: "number" },
       },
       required: ["commandTitle"],
@@ -559,12 +652,16 @@ const TOOLS = [
   {
     name: "add_read_model_slice",
     requiresCapability: "edit",
-    description: "Atomically append/insert an RMO read-model slice (with optional upstream EVT joins and optional UBA SCR).",
+    description:
+      "Atomically append/insert an RMO read-model slice (with optional upstream cross-slice EVT->RMO joins and optional UBA SCR). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly to the selected workflow (`w.end + 1`). (2) `sourceEventIds` are strictly validated: must be earlier EVT cards (`from.slc < insertAt`) from ONE SVC lane only. (3) Within-slice RMO->SCR is implicit and NOT stored in data-joins. Returns { slc, slcLabel, rmoId, scrId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
         wflIndex: { type: "number" },
+        workflowGoal: { type: "string" },
         at: { type: "number" },
+        strict: { type: "boolean" },
+        insert: { type: "boolean" },
         rmoTitle: { type: "string" },
         sourceEventIds: { type: "array", items: { type: "string" } },
         userLane: { type: "string" },
@@ -577,6 +674,12 @@ const TOOLS = [
             required: ["name"],
           },
         },
+        screenFields: { type: "array", items: { type: "object" } },
+        screenAreas: { type: "array", items: { type: "object" } },
+        wire: { type: "object" },
+        collections: { type: "array", items: { type: "object" } },
+        maps: { type: "array", items: { type: "string" } },
+        gwt: { type: "array", items: { type: "object" } },
         expectedCursor: { type: "number" },
       },
       required: ["rmoTitle"],
@@ -585,12 +688,16 @@ const TOOLS = [
   {
     name: "add_processor_unit",
     requiresCapability: "edit",
-    description: "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT).",
+    description:
+      "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the workflow's last slice. (2) `sourceEventIds` must reference earlier EVT cards from ONE source SVC lane; the target COM->EVT writes to `targetServiceLane`. (3) Only cross-slice `sourceEventIds->rmoId` joins are stored; within-unit PRO/COM/EVT links are implicit. (4) Use `proProps` when the external PRO introduces new data (renders white data-introducing PRO card with top-right gear). Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
         wflIndex: { type: "number" },
+        workflowGoal: { type: "string" },
         at: { type: "number" },
+        strict: { type: "boolean" },
+        insert: { type: "boolean" },
         userLane: { type: "string" },
         processorTitle: { type: "string" },
         todoTitle: { type: "string" },
@@ -606,6 +713,18 @@ const TOOLS = [
             required: ["name"],
           },
         },
+        proProps: {
+          type: "array",
+          description: "Optional new properties introduced by external processor (renders white PRO card).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        collections: { type: "array", items: { type: "object" } },
+        maps: { type: "array", items: { type: "string" } },
+        gwt: { type: "array", items: { type: "object" } },
         expectedCursor: { type: "number" },
       },
       required: ["processorTitle", "commandTitle"],
@@ -774,10 +893,39 @@ function getPrompt(name, args = {}) {
   throw new Error(`Prompt not found: ${name}`);
 }
 
+const CURSOR_WAIT_TOOLS = new Set([
+  "get_ast",
+  "get_board_html",
+  "list_workflows",
+  "list_slices",
+  "list_users",
+  "list_services",
+  "list_cards",
+  "list_joins",
+  "get_property_flow",
+  "analyze_board",
+  "list_events",
+  "export_ast",
+  "export_events",
+]);
+
+async function waitForBoardCursor(bridge, boardId, targetCursor, timeoutMs = 2000) {
+  const target = Number(targetCursor);
+  if (!Number.isFinite(target) || target <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ev = await bridge.call("list_events", { offset: 0, limit: 1 }, 1500, boardId);
+      if (ev && Number(ev.cursor) >= target) return;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 async function handleToolCall(name, args, bridge) {
   const p = args && typeof args === "object" ? args : {};
   const boardId = typeof p.boardId === "string" && p.boardId.trim() ? p.boardId.trim() : null;
-  const hasFile = typeof p.filePath === "string" && p.filePath.trim().length > 0;
+  const hasFile = typeof p.filePath === "string" && p.filePath.trim().length > 0 && name !== "save_board";
   const caps =
     bridge && typeof bridge.activeCapabilities === "function" ? bridge.activeCapabilities(boardId) : null;
   const toolDef = TOOLS.find((t) => t.name === name);
@@ -798,18 +946,85 @@ async function handleToolCall(name, args, bridge) {
     return textResult(bridge.selectClient(String(p.boardId || "").trim()));
   }
 
+  if (name === "create_board") {
+    const outPath = String(p.filePath || "").trim();
+    if (!outPath) throw new Error("filePath is required.");
+    const absOut = path.resolve(outPath);
+    const title = String(p.title || "Untitled EMD").trim() || "Untitled EMD";
+    const events = [{ type: "BoardTitleSet", title }];
+    for (const u of Array.isArray(p.users) ? p.users : []) {
+      const n = String(u || "").trim();
+      if (n) events.push({ type: "UserAdded", name: n });
+    }
+    for (const s of Array.isArray(p.services) ? p.services : []) {
+      const n = String(s || "").trim();
+      if (n) events.push({ type: "ServiceAdded", name: n });
+    }
+    for (const g of Array.isArray(p.workflows) ? p.workflows : []) {
+      const n = String(g || "").trim();
+      if (n) events.push({ type: "WorkflowAdded", goal: n });
+    }
+    const html = renderEventsBoardHtml(events, {
+      diagramBase: p.diagramBase || "../../diagram/",
+      embedEvents: true,
+    });
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, html, "utf8");
+    return textResult({
+      ok: true,
+      filePath: absOut,
+      title,
+      cursor: events.length,
+      pureEvents: true,
+      bytes: Buffer.byteLength(html, "utf8"),
+    });
+  }
+
+  if (name === "save_board") {
+    const outPath = String(p.filePath || "").trim();
+    if (!outPath) throw new Error("filePath is required.");
+    if (p.waitForCursor != null) {
+      await waitForBoardCursor(bridge, boardId, p.waitForCursor);
+    }
+    const exported = await bridge.call("export_events", {}, 8000, boardId);
+    const events = exported && Array.isArray(exported.events) ? exported.events : [];
+    const absOut = path.resolve(outPath);
+    const html = renderEventsBoardHtml(events, {
+      diagramBase: p.diagramBase || "../../diagram/",
+      embedEvents: true,
+    });
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, html, "utf8");
+    return textResult({
+      ok: true,
+      filePath: absOut,
+      headId: exported ? exported.headId : "main",
+      cursor: exported ? exported.cursor : events.length,
+      eventCount: events.length,
+      bytes: Buffer.byteLength(html, "utf8"),
+    });
+  }
+
   if (name === "compile_emd") {
     let md = typeof p.emdMarkdown === "string" ? p.emdMarkdown : "";
     if (!md && p.emdPath) {
       md = fs.readFileSync(path.resolve(p.emdPath), "utf8");
     }
     if (!md) throw new Error("Provide emdMarkdown or emdPath.");
-    const html = compileHtml(md, { diagramBase: p.diagramBase || "../../diagram/" });
+    const html = compileHtml(md, {
+      diagramBase: p.diagramBase || "../../diagram/",
+      embedEvents: !!p.embedEvents,
+    });
     if (p.outputPath) {
       const absOut = path.resolve(p.outputPath);
       fs.mkdirSync(path.dirname(absOut), { recursive: true });
       fs.writeFileSync(absOut, html, "utf8");
-      return textResult({ ok: true, outputPath: absOut, bytes: Buffer.byteLength(html, "utf8") });
+      return textResult({
+        ok: true,
+        outputPath: absOut,
+        embedEvents: !!p.embedEvents,
+        bytes: Buffer.byteLength(html, "utf8"),
+      });
     }
     return textResult(html);
   }
@@ -826,8 +1041,11 @@ async function handleToolCall(name, args, bridge) {
     if (name === "list_cards") return textResult(listCards(content, p));
     if (name === "list_joins") return textResult(listJoins(content));
     if (name === "get_property_flow") return textResult(getPropertyFlow(content, p));
-    if (name === "list_events") {
+    if (name === "list_events" || name === "export_events") {
       const events = eventsFromBoardFile(p.filePath, content);
+      if (name === "export_events") {
+        return textResult({ headId: "main", cursor: events.length, total: events.length, events });
+      }
       const off = Math.max(0, Number(p.offset) || 0);
       const lim = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : events.length;
       return textResult({ cursor: events.length, total: events.length, events: events.slice(off, off + lim) });
@@ -840,6 +1058,11 @@ async function handleToolCall(name, args, bridge) {
       return textResult(report);
     }
     throw new Error(`Tool ${name} requires a live connected board (filePath not supported).`);
+  }
+
+  // Optional read barrier for concurrent/async live boards
+  if (p.waitForCursor != null && CURSOR_WAIT_TOOLS.has(name)) {
+    await waitForBoardCursor(bridge, boardId, p.waitForCursor);
   }
 
   // Live WS bridge

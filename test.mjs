@@ -5,9 +5,24 @@ import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import vm from "node:vm";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { createWsBridge } from "./ws-bridge.mjs";
+import {
+  getAst,
+  getBoardHtml,
+  listWorkflows,
+  listSlices,
+  listUsers,
+  listServices,
+  listCards,
+  listJoins,
+  getPropertyFlow,
+} from "./board-parser.mjs";
+
+const require = createRequire(import.meta.url);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -367,6 +382,7 @@ test("MCP tools/list gates edit_* and analyze_board on optional live capabilitie
   const wsPort = 14891 + Math.floor(Math.random() * 500);
   const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "0", EMD_MCP_PORT: String(wsPort) });
   let ws;
+  let registeredPlugin = null;
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Timed out waiting for WS bridge bind")), 5000);
@@ -573,5 +589,385 @@ test("Per-EMD process supports Streamable HTTP /mcp, multi-board routing, resour
     // Verify session file cleanup ran on close
     assert.equal(fs.readdirSync(sessDir).length, 0);
     fs.rmSync(sessDir, { recursive: true, force: true });
+  }
+});
+
+test("E2E Todo App workflow via create_board, live module.js macros, strict validation, analyze_board (0 issues), and save_board", async () => {
+  const builder = require(path.join(repoRoot, "diagram", "builder.js"));
+  const analyzerCore = require(path.join(repoRoot, "modules", "analyzer", "core.js"));
+  const moduleSrc = fs.readFileSync(path.join(__dirname, "module.js"), "utf8");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-mcp-e2e-"));
+  const boardFile = path.join(tmpDir, "todo-model.emd.html");
+  const savedFile = path.join(tmpDir, "todo-saved.emd.html");
+  const wsPort = 15800 + Math.floor(Math.random() * 400);
+  const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "0", EMD_MCP_PORT: String(wsPort) });
+  let ws;
+  let registeredPlugin = null;
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("Timed out waiting for E2E WS bridge")), 5000);
+      client.proc.stderr.on("data", (d) => {
+        if (String(d).includes(`:${wsPort}`)) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+    });
+
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "e2e-todo", version: "1.0.0" },
+    });
+    client.notify("notifications/initialized", {});
+
+    // 1. Create pure-events board via create_board
+    const created = await client.request("tools/call", {
+      name: "create_board",
+      arguments: {
+        filePath: boardFile,
+        title: "Todo App",
+        users: ["Owner"],
+        services: ["Todos"],
+      },
+    });
+    const createdJson = JSON.parse(created.result.content[0].text);
+    assert.equal(createdJson.ok, true);
+    assert.equal(createdJson.pureEvents, true);
+    const createdHtml = fs.readFileSync(boardFile, "utf8");
+    const mSeed = createdHtml.match(/<script[^>]*id=["']emd-events["'][^>]*>([\s\S]*?)<\/script>/i);
+    assert.ok(mSeed, "create_board must embed #emd-events");
+    const seedEvents = JSON.parse(mSeed[1]);
+
+    // Also verify compile_emd({ embedEvents: true }) embeds #emd-events
+    const compWithEvents = await client.request("tools/call", {
+      name: "compile_emd",
+      arguments: { emdMarkdown: "# EMD: Quick\n\n**WFLs:**\n- WFL1 Go: SLC1.1–SLC1.1\n", embedEvents: true },
+    });
+    assert.match(compWithEvents.result.content[0].text, /id="emd-events"/);
+
+    // 2. Boot real modules/mcp/module.js in a headless DOM/runtime sandbox backed by builder.js + analyzer/core.js
+    const usedIds = (st) => new Set(Object.keys(st.cardsById || {}));
+    const head = { id: "main", name: "main", events: seedEvents.slice() };
+    const currentHtml = () => {
+      const st = builder.projectEvents(head.events.slice(0, edit.session.cursor));
+      const inner = builder.renderStateToBoardHtml(st);
+      return `<!DOCTYPE html><html><head><title>${st.title}</title></head><body>${inner}</body></html>`;
+    };
+    const listeners = new Map();
+    const edit = {
+      session: { board: {}, root: { dataset: {} }, cursor: head.events.length, history: { headId: "main", heads: [head] } },
+      rebindRoot() {},
+      canUsePureEvents() {
+        return true;
+      },
+      currentHead() {
+        return head;
+      },
+      appendEvents(evs) {
+        head.events.push(...evs);
+        edit.session.cursor = head.events.length;
+      },
+      placeOverlays() {},
+      afterPaint() {},
+      sliceCount() {
+        return builder.projectEvents(head.events.slice(0, edit.session.cursor)).slices;
+      },
+      uniqueId(_board, kind, title) {
+        const st = builder.projectEvents(head.events.slice(0, edit.session.cursor));
+        const existing = usedIds(st);
+        const base = `${kind}-${builder.kebab(title)}`;
+        if (!existing.has(base)) return base;
+        let n = 2;
+        while (existing.has(`${base}-${n}`)) n += 1;
+        return `${base}-${n}`;
+      },
+    };
+    const sandbox = {
+      console,
+      URL,
+      URLSearchParams,
+      CustomEvent: class CustomEvent {
+        constructor(type) {
+          this.type = type;
+        }
+      },
+      location: { href: "http://local/todo-model.emd.html", search: `?mcp=ws://127.0.0.1:${wsPort}/ws` },
+      localStorage: { getItem: () => null },
+      document: {
+        title: "Todo App",
+        querySelector: () => null,
+        getElementById: (id) => {
+          const st = builder.projectEvents(head.events.slice(0, edit.session.cursor));
+          return st.cardsById[id] ? { id } : null;
+        },
+      },
+      WebSocket: class HarnessWs {
+        constructor(url) {
+          this.readyState = 0;
+          ws = new WebSocket(url);
+          ws.addEventListener("open", () => {
+            this.readyState = 1;
+            this.emit("open", {});
+          });
+          ws.addEventListener("message", (ev) => this.emit("message", { data: ev.data }));
+          ws.addEventListener("close", () => {
+            this.readyState = 3;
+            this.emit("close", {});
+          });
+        }
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        }
+        emit(type, ev) {
+          for (const fn of listeners.get(type) || []) fn(ev);
+        }
+        send(data) {
+          ws.send(data);
+        }
+        close() {
+          ws.close();
+        }
+      },
+      setTimeout,
+      clearTimeout,
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      emdBuilder: builder,
+      emdEdit: edit,
+      emdAnalyzer: {
+        analyze() {
+          const st = builder.projectEvents(head.events.slice(0, edit.session.cursor));
+          return analyzerCore.analyzeState(analyzerCore.stateToAnalyzerInput(st));
+        },
+      },
+      emdModules: {
+        isEnabled: (id) => id === "edit" || id === "analyzer",
+        register: (p) => {
+          registeredPlugin = p;
+        },
+      },
+      emd: {
+        getAst: () => getAst(currentHtml()),
+        getBoardHtml: () => getBoardHtml(currentHtml()),
+        exportAst: () => getAst(currentHtml()),
+        listWorkflows: () => listWorkflows(currentHtml()),
+        listSlices: () => listSlices(currentHtml()),
+        listUsers: () => listUsers(currentHtml()),
+        listServices: () => listServices(currentHtml()),
+        listCards: (f) => listCards(currentHtml(), f),
+        listJoins: () => listJoins(currentHtml()),
+        getPropertyFlow: (f) => getPropertyFlow(currentHtml(), f),
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.WebSocket.OPEN = 1;
+    vm.runInNewContext(moduleSrc, sandbox);
+    assert.ok(registeredPlugin && typeof registeredPlugin.install === "function");
+    registeredPlugin.install();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify tool description for edit_remove_card specifies cardId
+    const toolsList = await client.request("tools/list", {});
+    const rmCardDef = toolsList.result.tools.find((t) => t.name === "edit_remove_card");
+    assert.match(rmCardDef.description, /cardId/);
+
+    const callTool = async (toolName, toolArgs) => {
+      const r = await client.request("tools/call", { name: toolName, arguments: toolArgs });
+      return { isError: !!r.result.isError, text: r.result.content[0].text, json: !r.result.isError ? JSON.parse(r.result.content[0].text) : null };
+    };
+
+    // 3. Create 4 workflows upfront (exact Hermes sequence that previously broke!)
+    const goals = ["Add a todo", "Finish a todo", "Reopen a todo", "Delete a todo"];
+    for (let i = 0; i < goals.length; i += 1) {
+      const w = await callTool("edit_add_workflow", { goal: goals[i] });
+      assert.equal(w.json.wflIndex, i);
+    }
+
+    // WFL 0: Add a todo
+    const c1 = await callTool("add_command_slice", {
+      wflIndex: 0,
+      userLane: "owner",
+      serviceLane: "todos",
+      screenTitle: "Todo List",
+      commandTitle: "Add Todo",
+      eventTitle: "Todo Added",
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Buy milk" },
+      ],
+      screenFields: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Buy milk" },
+      ],
+      gwt: [{ given: [], when: { title: "Add Todo", props: [{ name: "title", value: "Buy milk" }] }, then: { title: "Todo Added" } }],
+    });
+    assert.equal(c1.json.slc, 1);
+    assert.equal(c1.json.slcLabel, "1.1");
+    const r1 = await callTool("add_read_model_slice", {
+      wflIndex: 0,
+      userLane: "owner",
+      screenTitle: "Todo List",
+      rmoTitle: "Open Todos",
+      sourceEventIds: [c1.json.evtId],
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Buy milk" },
+      ],
+    });
+    assert.equal(r1.json.slc, 2);
+    assert.equal(r1.json.slcLabel, "1.2");
+
+    // WFL 1: Finish a todo
+    const c2 = await callTool("add_command_slice", {
+      wflIndex: 1,
+      userLane: "owner",
+      serviceLane: "todos",
+      screenTitle: "Todo List",
+      commandTitle: "Complete Todo",
+      eventTitle: "Todo Completed",
+      props: [{ name: "todoId", value: "T-1" }],
+      screenFields: [{ name: "todoId", value: "T-1" }],
+    });
+    assert.equal(c2.json.slc, 3);
+    assert.equal(c2.json.slcLabel, "2.1");
+    const r2 = await callTool("add_read_model_slice", {
+      wflIndex: 1,
+      userLane: "owner",
+      screenTitle: "Todo List",
+      rmoTitle: "Done Todos",
+      sourceEventIds: [c1.json.evtId, c2.json.evtId],
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Buy milk" },
+      ],
+    });
+    assert.equal(r2.json.slc, 4);
+    assert.equal(r2.json.slcLabel, "2.2");
+
+    // WFL 2: Reopen a todo
+    const c3 = await callTool("add_command_slice", {
+      wflIndex: 2,
+      userLane: "owner",
+      serviceLane: "todos",
+      screenTitle: "Todo List",
+      commandTitle: "Reopen Todo",
+      eventTitle: "Todo Reopened",
+      props: [{ name: "todoId", value: "T-1" }],
+      screenFields: [{ name: "todoId", value: "T-1" }],
+    });
+    assert.equal(c3.json.slc, 5);
+    assert.equal(c3.json.slcLabel, "3.1");
+    const r3 = await callTool("add_read_model_slice", {
+      wflIndex: 2,
+      userLane: "owner",
+      screenTitle: "Todo List",
+      rmoTitle: "Open Todos",
+      sourceEventIds: [c1.json.evtId, c2.json.evtId, c3.json.evtId],
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Buy milk" },
+      ],
+    });
+    assert.equal(r3.json.slc, 6);
+    assert.equal(r3.json.slcLabel, "3.2");
+
+    // WFL 3: Delete a todo
+    const c4 = await callTool("add_command_slice", {
+      wflIndex: 3,
+      userLane: "owner",
+      serviceLane: "todos",
+      screenTitle: "Todo List",
+      commandTitle: "Delete Todo",
+      eventTitle: "Todo Deleted",
+      props: [{ name: "todoId", value: "T-1" }],
+      screenFields: [{ name: "todoId", value: "T-1" }],
+    });
+    assert.equal(c4.json.slc, 7);
+    assert.equal(c4.json.slcLabel, "4.1");
+    const r4 = await callTool("add_read_model_slice", {
+      wflIndex: 3,
+      userLane: "owner",
+      screenTitle: "Todo List",
+      rmoTitle: "Open Todos",
+      sourceEventIds: [c1.json.evtId, c4.json.evtId],
+      props: [{ name: "todoId", value: "T-1" }],
+    });
+    assert.equal(r4.json.slc, 8);
+    assert.equal(r4.json.slcLabel, "4.2");
+
+    // Verify reads with waitForCursor
+    const wflRes = await callTool("list_workflows", { waitForCursor: r4.json.appliedCursor });
+    assert.equal(wflRes.json.length, 4);
+    assert.deepEqual(
+      wflRes.json.map((w) => `${w.startLabel}-${w.endLabel}`),
+      ["1.1-1.2", "2.1-2.2", "3.1-3.2", "4.1-4.2"]
+    );
+
+    const joinsRes = await callTool("list_joins", { waitForCursor: r4.json.appliedCursor });
+    assert.equal(joinsRes.json.length, 8);
+    for (const j of joinsRes.json) {
+      assert.equal(j.band, "lower", `Expected canonical lower (evt->rmo) join, got ${j.band}`);
+      assert.ok(j.fromId.startsWith("evt-"), `Expected EVT source, got ${j.fromId}`);
+      assert.ok(j.toId.startsWith("rmo-"), `Expected RMO target, got ${j.toId}`);
+      assert.ok(j.fromSlc < j.toSlc, "Join must flow strictly left -> right");
+    }
+
+    // Zero Information Correctness issues!
+    const icRes = await callTool("analyze_board", { waitForCursor: r4.json.appliedCursor });
+    assert.equal(icRes.json.issueCount, 0, JSON.stringify(icRes.json.issues, null, 2));
+
+    const astRes = await client.request("tools/call", { name: "get_ast", arguments: {} });
+    assert.match(astRes.result.content[0].text, /SLC1\.1/);
+    assert.match(astRes.result.content[0].text, /SLC4\.2/);
+
+    // 4. Negative strict validation checks
+    const badWfl = await callTool("add_command_slice", { wflIndex: 99, commandTitle: "Bad" });
+    assert.equal(badWfl.isError, true);
+    assert.match(badWfl.text, /out of range/i);
+
+    const badWithinJoin = await callTool("edit_add_join", { fromId: c1.json.scrId, toId: c1.json.comId });
+    assert.equal(badWithinJoin.isError, true);
+    assert.match(badWithinJoin.text, /EVT->RMO/i);
+
+    const badSameSliceJoin = await callTool("edit_add_join", { fromId: r1.json.rmoId, toId: r1.json.scrId });
+    assert.equal(badSameSliceJoin.isError, true);
+
+    const badBackwardJoin = await callTool("edit_add_join", { fromId: c2.json.evtId, toId: r1.json.rmoId });
+    assert.equal(badBackwardJoin.isError, true);
+    assert.match(badBackwardJoin.text, /left -> right/i);
+
+    const badOccupiedStrict = await callTool("add_read_model_slice", { wflIndex: 0, at: 1, strict: true, rmoTitle: "Collide" });
+    assert.equal(badOccupiedStrict.isError, true);
+    assert.match(badOccupiedStrict.text, /occupied/i);
+
+    await callTool("edit_add_service", { name: "Billing" });
+    const cBill = await callTool("add_command_slice", {
+      wflIndex: 0,
+      serviceLane: "billing",
+      commandTitle: "Bill Owner",
+      eventTitle: "Owner Billed",
+      props: [{ name: "fee", value: "$1" }],
+      screenFields: [{ name: "fee", value: "$1" }],
+    });
+    const badMultiSvc = await callTool("edit_add_join", { fromId: cBill.json.evtId, toId: r2.json.rmoId });
+    assert.equal(badMultiSvc.isError, true);
+    assert.match(badMultiSvc.text, /one SVC/i);
+
+    // 5. Save persisted pure-events board and verify offline inspect
+    const saved = await callTool("save_board", { filePath: savedFile });
+    assert.equal(saved.json.ok, true);
+    assert.ok(saved.json.eventCount >= r4.json.appliedCursor);
+    const offlineCheck = await callTool("analyze_board", { filePath: savedFile });
+    assert.equal(offlineCheck.json.issueCount, 0, JSON.stringify(offlineCheck.json.issues));
+  } finally {
+    if (registeredPlugin && typeof registeredPlugin.uninstall === "function") {
+      registeredPlugin.uninstall();
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

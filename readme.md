@@ -81,9 +81,25 @@ Each running EMD project launches its own MCP process rather than a single globa
 - Inside one process, both an HTML browser tab and an `emd-desktop` window can connect simultaneously — use `list_boards` and `select_board` (or pass `boardId` to any live tool) to inspect or target a specific window.
 - Every server also exposes **Streamable HTTP** at `POST http://127.0.0.1:<port>/mcp` (run standalone with `node modules/mcp/server.mjs --http --port 4789 --project <name> --token <secret>`).
 
+## Authoring Workflow & Event Modeling Invariants
+
+1. **Create or compile an event-sourced board**:
+   - Call `create_board` (`{ filePath, title, users, services, workflows }`) to seed a pure-events `.emd.html` file containing `#emd-events`, OR call `compile_emd` with `embedEvents: true` (without `embedEvents: true`, compiled boards are snapshot-only and cannot run atomic slice macros).
+2. **Connect & build workflows / slices cleanly**:
+   - Declare workflows upfront with `edit_add_workflow` (returns `wflIndex` and `appliedCursor`) or per workflow as you go; omitting `at` on `add_command_slice`, `add_read_model_slice`, and `add_processor_unit` automatically appends after the workflow's last slice without overlapping spans.
+   - Out-of-range `wflIndex` throws loudly; passing `strict: true` rejects an already-occupied `at` unless `insert: true` is specified.
+   - All authoring mutations return `appliedCursor`; pass `waitForCursor` to subsequent read calls when synchronizing across async clients.
+   - Macros accept rich UI/test details directly: `screenFields`, `screenAreas`, `wire`, `collections`, `maps`, `gwt`, and `proProps` (white-card data-introducing PRO).
+3. **Canonical joins (`EVT -> RMO`, `RMO -> SCR`, `ERR -> SCR` only)**:
+   - Joins must flow strictly left -> right (`from.slc < to.slc`). Within-slice connectors (`SCR->COM`, `COM->EVT`, `RMO->SCR`, `RMO->PRO`, `PRO->COM`) are implicit and rejected by `edit_add_join` / `edit_set_joins`.
+   - RMOs may project EVTs from only **one** `SVC` lane; use `add_processor_unit` to cross services.
+4. **Verify & Persist**:
+   - Call `analyze_board` (`emd://rules/event-modeling`) to audit Information Correctness (`unsourced-*-value`, `backward-join`, `multi-svc-rmo`, `non-canonical-join`, `missing-evt-after-com`).
+   - Call `save_board` (or `export_events`) to write the live event stream and rendered board back to `.emd.html`.
+
 ## Optional Module Capabilities
 
-- **Base (always available)**: `list_boards`, `select_board`, `list_events`, `list_branches`, `get_ast`, `list_*`, `get_property_flow`, view preferences, hover locks, `compile_emd`, MCP Resources (`emd://rules/event-modeling`, `emd://board/current/*`), and Prompts.
+- **Base (always available)**: `list_boards`, `select_board`, `list_events`, `export_events`, `list_branches`, `get_ast`, `list_*`, `get_property_flow`, view preferences, hover locks, `create_board`, `save_board`, `compile_emd`, MCP Resources (`emd://rules/event-modeling`, `emd://board/current/*`), and Prompts.
 - **`+Edit`** (`optionalDependencies: ["edit"]`): unlocks `edit_*` mutations (with optional `expectedCursor` optimistic concurrency guard), `seek_history`, `fork_branch`, `switch_branch`, `undo`, `redo`, and atomic domain macros (`add_command_slice`, `add_read_model_slice`, `add_processor_unit`).
 - **`+Analyzer`** (`optionalDependencies: ["analyzer"]`): unlocks `analyze_board` for Information Correctness diagnostics.
 

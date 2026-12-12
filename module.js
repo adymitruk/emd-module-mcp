@@ -206,6 +206,259 @@
     notifyBoardChanged();
   }
 
+  function currentEventsSlice(edit) {
+    const head = edit && typeof edit.currentHead === "function" ? edit.currentHead() : null;
+    if (!head || !Array.isArray(head.events)) return [];
+    const cur = edit.session && Number.isFinite(edit.session.cursor) ? edit.session.cursor : head.events.length;
+    return head.events.slice(0, Math.max(0, Math.min(cur, head.events.length)));
+  }
+
+  function projectCurrentState(edit) {
+    const events = currentEventsSlice(edit);
+    if (window.emdBuilder && typeof window.emdBuilder.projectEvents === "function") {
+      return window.emdBuilder.projectEvents(events);
+    }
+    return {
+      slices: edit.sliceCount(edit.session.root),
+      wfls: [],
+      cardsById: {},
+      joins: [],
+      usrs: [],
+      svcs: [],
+    };
+  }
+
+  function stateSliceLabel(state, slc) {
+    if (window.emdBuilder && typeof window.emdBuilder.sliceLabel === "function") {
+      return window.emdBuilder.sliceLabel(slc, state.wfls || []);
+    }
+    const n = Number(slc) || 0;
+    const wfls = Array.isArray(state && state.wfls) ? state.wfls : [];
+    for (let i = 0; i < wfls.length; i += 1) {
+      const w = wfls[i];
+      if (w && w.end >= w.start && n >= w.start && n <= w.end) {
+        return i + 1 + "." + (n - w.start + 1);
+      }
+    }
+    return String(n || slc);
+  }
+
+  function isProSeamInState(state, at) {
+    const pos = Number(at);
+    if (!Number.isFinite(pos) || pos < 2 || !state || !state.cardsById) return false;
+    const cards = Object.values(state.cardsById);
+    const leftPros = cards.filter((c) => c.slc === pos - 1 && c.band === "uba" && c.kind === "pro");
+    return leftPros.some((lp) =>
+      cards.some((rp) => rp.slc === pos && rp.band === "uba" && rp.kind === "pro" && rp.lane === lp.lane)
+    );
+  }
+
+  function resolveMacroTarget(state, p) {
+    const wfls = Array.isArray(state && state.wfls) ? state.wfls : [];
+    const hasWflIdx = p.wflIndex != null && String(p.wflIndex).trim() !== "";
+    let needNewWfl = false;
+    let targetWfl = 0;
+    if (hasWflIdx) {
+      const idx = Number(p.wflIndex);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= wfls.length) {
+        throw new Error(
+          `wflIndex ${p.wflIndex} is out of range (valid: ${wfls.length ? `0..${wfls.length - 1}` : "none yet"}). Call edit_add_workflow first.`
+        );
+      }
+      targetWfl = idx;
+    } else if (wfls.length > 0) {
+      targetWfl = wfls.length - 1;
+    } else {
+      needNewWfl = true;
+      targetWfl = 0;
+    }
+
+    const totalSlices = Number(state && state.slices) || 0;
+    let insertAt;
+    if (p.at != null && String(p.at).trim() !== "") {
+      const req = Number(p.at);
+      if (!Number.isInteger(req) || req < 1 || req > totalSlices + 1) {
+        throw new Error(`Invalid 'at' position ${p.at}; valid range is 1..${totalSlices + 1}.`);
+      }
+      if (isProSeamInState(state, req)) {
+        throw new Error(`Cannot insert inside a locked PRO unit between SLC${stateSliceLabel(state, req - 1)} and SLC${stateSliceLabel(state, req)}.`);
+      }
+      if (p.strict === true && req <= totalSlices && p.insert !== true) {
+        throw new Error(
+          `Slice ${req} (SLC${stateSliceLabel(state, req)}) is already occupied (strict mode). Omit 'at' to append to workflow, or pass insert: true to shift existing slices right.`
+        );
+      }
+      insertAt = req;
+    } else if (needNewWfl) {
+      insertAt = totalSlices + 1;
+    } else {
+      const owner = wfls[targetWfl];
+      if (owner && owner.end >= owner.start) {
+        insertAt = owner.end + 1;
+      } else {
+        let prevEnd = 0;
+        for (let i = targetWfl - 1; i >= 0; i -= 1) {
+          if (wfls[i] && wfls[i].end >= wfls[i].start) {
+            prevEnd = wfls[i].end;
+            break;
+          }
+        }
+        insertAt = prevEnd + 1;
+      }
+    }
+
+    return { needNewWfl, targetWfl, insertAt };
+  }
+
+  function validateCanonicalJoinInState(state, fromCard, toCard, incomingSourceIdsOverride) {
+    if (!fromCard) throw new Error("Source card not found.");
+    if (!toCard) throw new Error("Target card not found.");
+    const fromKind = String(fromCard.kind || "").toLowerCase();
+    const toKind = String(toCard.kind || "").toLowerCase();
+    const fk = fromKind.toUpperCase();
+    const tk = toKind.toUpperCase();
+    const allowed =
+      (fromKind === "evt" && toKind === "rmo") ||
+      (fromKind === "rmo" && toKind === "scr") ||
+      (fromKind === "err" && toKind === "scr");
+    if (!allowed) {
+      throw new Error(
+        `Invalid join ${fk} '${fromCard.title}' -> ${tk} '${toCard.title}'. Only cross-slice EVT->RMO, RMO->SCR, and ERR->SCR connectors are stored; within-slice links (SCR->COM, COM->EVT, RMO->SCR, RMO->PRO, PRO->COM) are implicit.`
+      );
+    }
+    if (!(fromCard.slc < toCard.slc)) {
+      throw new Error(
+        `Connector from '${fromCard.title}' (SLC${stateSliceLabel(state, fromCard.slc)}) to '${toCard.title}' (SLC${stateSliceLabel(state, toCard.slc)}) must flow strictly left -> right (from.slc < to.slc).`
+      );
+    }
+    if (fromKind === "evt" && toKind === "rmo") {
+      const srcIds = Array.isArray(incomingSourceIdsOverride)
+        ? incomingSourceIdsOverride
+        : (state.joins || [])
+            .map((pair) => {
+              if (typeof pair === "string") {
+                const idx = pair.indexOf(":");
+                return idx > 0 ? { fromId: pair.slice(0, idx), toId: pair.slice(idx + 1) } : null;
+              }
+              return pair;
+            })
+            .filter((j) => j && j.toId === toCard.id)
+            .map((j) => j.fromId)
+            .concat([fromCard.id]);
+      const svcLanes = new Set();
+      for (const sid of srcIds) {
+        const sc = sid === fromCard.id ? fromCard : state.cardsById && state.cardsById[sid];
+        if (sc && sc.kind === "evt" && sc.lane) svcLanes.add(sc.lane);
+      }
+      if (fromCard.lane) svcLanes.add(fromCard.lane);
+      if (svcLanes.size > 1) {
+        throw new Error(
+          `RMO '${toCard.title}' may only project EVTs from one SVC lane (found: ${[...svcLanes].join(", ")}); use add_processor_unit to cross services.`
+        );
+      }
+    }
+  }
+
+  function buildWireFromParams(p, defaultDataClass, submitLabel) {
+    if (p.wire && typeof p.wire === "object") return p.wire;
+    const fields = Array.isArray(p.screenFields) ? p.screenFields : [];
+    const areas = Array.isArray(p.screenAreas) ? p.screenAreas : [];
+    if (!fields.length && !areas.length) return undefined;
+    const nodeForField = (f) => {
+      if (!f || typeof f !== "object") return null;
+      const name = String(f.name || "").trim();
+      const caption = f.caption != null ? String(f.caption) : name;
+      const val = f.value == null ? "" : String(f.value);
+      const kind = String(f.kind || (defaultDataClass === "com-data" ? "text" : "label")).toLowerCase();
+      const dc = f.dataClass != null ? String(f.dataClass) : defaultDataClass;
+      if (kind === "label" || kind === "display") {
+        return { type: "label", caption: caption ? `${caption}:` : "", text: val, dataProp: name || undefined, dataClass: dc || undefined };
+      }
+      if (kind === "button") {
+        return { type: "button", text: caption || val || "Action", dataProp: name || undefined, dataClass: dc || undefined };
+      }
+      return {
+        type: kind === "date" ? "date" : "text",
+        caption,
+        value: val,
+        dataProp: name || undefined,
+        dataClass: dc || undefined,
+        readonly: false,
+      };
+    };
+    const children = [];
+    for (const a of areas) {
+      if (!a || typeof a !== "object") continue;
+      const sub = Array.isArray(a.items) ? a.items : Array.isArray(a.fields) ? a.fields : [];
+      children.push({
+        type: "area",
+        legend: String(a.title || a.legend || ""),
+        children: sub.map(nodeForField).filter(Boolean),
+      });
+    }
+    for (const f of fields) {
+      const node = nodeForField(f);
+      if (node) children.push(node);
+    }
+    if (submitLabel && fields.length) {
+      children.push({ type: "row", align: "end", children: [{ type: "button", text: submitLabel }] });
+    }
+    return { type: "col", children };
+  }
+
+  function normalizeGwtCards(gwt) {
+    if (!Array.isArray(gwt)) return [];
+    const out = [];
+    const pushAsCard = (entry, fallbackKind) => {
+      if (!entry) return;
+      if (typeof entry === "string" && entry.trim()) {
+        out.push({ kind: fallbackKind, title: entry.trim(), props: [], collections: [] });
+      } else if (typeof entry === "object") {
+        const title = String(entry.title || entry.text || "").trim();
+        const props = normalizeProps(entry.props);
+        const collections = normalizeCollections(entry.collections);
+        if (title || props.length || collections.length) {
+          out.push({
+            kind: String(entry.kind || fallbackKind).toLowerCase(),
+            title: title || fallbackKind.toUpperCase(),
+            props,
+            collections,
+          });
+        }
+      }
+    };
+    for (const item of gwt) {
+      if (!item || typeof item !== "object") continue;
+      if (item.kind && item.title) {
+        pushAsCard(item, String(item.kind).toLowerCase());
+        continue;
+      }
+      const listOf = (v) => (Array.isArray(v) ? v : v != null ? [v] : []);
+      listOf(item.given).forEach((g) => pushAsCard(g, "evt"));
+      listOf(item.when).forEach((w) => pushAsCard(w, "com"));
+      listOf(item.then).forEach((t) => pushAsCard(t, "evt"));
+      if (!item.given && !item.when && !item.then && (item.title || item.text)) {
+        pushAsCard(item, "evt");
+      }
+    }
+    return out;
+  }
+
+  function appendAnnotationEvents(evs, insertAt, rmoId, p) {
+    if (Array.isArray(p.maps)) {
+      for (const m of p.maps) {
+        const text = typeof m === "string" ? m.trim() : m && typeof m.text === "string" ? m.text.trim() : "";
+        if (text) evs.push({ type: "MapAdded", slc: insertAt, text });
+      }
+    }
+    if (Array.isArray(p.gwt) && p.gwt.length) {
+      const cards = normalizeGwtCards(p.gwt);
+      if (cards.length) {
+        evs.push({ type: "GwtTimelineAdded", slc: insertAt, isEmd: false, rmoId: rmoId || "", cards });
+      }
+    }
+  }
+
   function dispatch(method, params) {
     const p = params && typeof params === "object" ? params : {};
     const api = window.emd;
@@ -263,7 +516,7 @@
         if (!title) throw new Error("title is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "BoardTitleSet", title }]);
-          return { title };
+          return { title, appliedCursor: edit.session.cursor };
         }
         document.title = title;
         const t = document.getElementById("emd-header-title");
@@ -273,12 +526,20 @@
         return { title };
       }
       case "edit_add_workflow": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const goal = String(p.goal || "New workflow");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
-          const nextSlc = edit.sliceCount(edit.session.root) + 1;
+          const stBefore = projectCurrentState(edit);
+          const nextSlc = (stBefore.slices || 0) + 1;
+          const wflIndex = (stBefore.wfls || []).length;
           runEventsEdit(edit, [{ type: "WorkflowAdded", goal }]);
-          return { slc: nextSlc, goal };
+          return {
+            wflIndex,
+            slc: nextSlc,
+            goal,
+            appliedCursor: edit.session.cursor,
+            workflowCount: wflIndex + 1,
+          };
         }
         const { board, root } = edit.session;
         edit.beginDraft();
@@ -379,8 +640,44 @@
         return { band, lane, name };
       }
       case "edit_add_slice": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const { board, root } = edit.session;
+        const st = p.type ? String(p.type).toLowerCase() : null;
+        if (edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const curState = projectCurrentState(edit);
+          const target = resolveMacroTarget(curState, p);
+          const evs = [];
+          if (target.needNewWfl) {
+            evs.push({ type: "WorkflowAdded", goal: String(p.workflowGoal || "Workflow 1") });
+          }
+          evs.push({
+            type: "SliceAdded",
+            wflIndex: target.targetWfl,
+            sliceType: st || undefined,
+            at: target.insertAt,
+            autoPlaceholder: true,
+          });
+          runEventsEdit(edit, evs);
+          const nextState = projectCurrentState(edit);
+          return st === "pro"
+            ? {
+                slc: target.insertAt,
+                rightSlc: target.insertAt + 1,
+                slcLabel: stateSliceLabel(nextState, target.insertAt),
+                type: "pro",
+                appliedCursor: edit.session.cursor,
+                sliceCount: nextState.slices,
+                workflowCount: (nextState.wfls || []).length,
+              }
+            : {
+                slc: target.insertAt,
+                slcLabel: stateSliceLabel(nextState, target.insertAt),
+                type: st,
+                appliedCursor: edit.session.cursor,
+                sliceCount: nextState.slices,
+                workflowCount: (nextState.wfls || []).length,
+              };
+        }
         const wfls = edit.wflList(board);
         const wflIndex = Number.isFinite(Number(p.wflIndex))
           ? Number(p.wflIndex)
@@ -389,33 +686,6 @@
         const requestedAt = Number.isFinite(Number(p.at)) ? Number(p.at) : null;
         if (requestedAt != null && edit.isProSeam && edit.isProSeam(board, requestedAt)) {
           throw new Error("Cannot insert a slice between the two halves of a locked PRO unit.");
-        }
-        const st = p.type ? String(p.type).toLowerCase() : null;
-        if (edit.canUsePureEvents && edit.canUsePureEvents()) {
-          const insertAt =
-            requestedAt != null
-              ? requestedAt
-              : owner
-                ? (parseInt(owner.dataset.slc, 10) || 1) +
-                  (parseInt(owner.dataset.span || "1", 10) || 1)
-                : edit.sliceCount(root) + 1;
-          const evs = [];
-          let targetWflIdx = wflIndex;
-          if (!owner) {
-            targetWflIdx = 0;
-            evs.push({ type: "WorkflowAdded", goal: "New workflow" });
-          }
-          evs.push({
-            type: "SliceAdded",
-            wflIndex: targetWflIdx,
-            sliceType: st || undefined,
-            at: insertAt,
-            autoPlaceholder: true,
-          });
-          runEventsEdit(edit, evs);
-          return st === "pro"
-            ? { slc: insertAt, rightSlc: insertAt + 1, type: "pro" }
-            : { slc: insertAt, type: st };
         }
         edit.beginDraft();
         const at = owner
@@ -604,16 +874,22 @@
         return { removedCardId: cardId };
       }
       case "edit_add_join": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const fromId = String(p.fromId || "").trim();
         const toId = String(p.toId || "").trim();
         if (!fromId || !toId) throw new Error("fromId and toId are required.");
+        if (edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          validateCanonicalJoinInState(
+            st,
+            st.cardsById && st.cardsById[fromId],
+            st.cardsById && st.cardsById[toId]
+          );
+          runEventsEdit(edit, [{ type: "JoinAdded", fromId, toId }]);
+          return { fromId, toId, appliedCursor: edit.session.cursor };
+        }
         if (!document.getElementById(fromId)) throw new Error("Source card not found: " + fromId);
         if (!document.getElementById(toId)) throw new Error("Target card not found: " + toId);
-        if (edit.canUsePureEvents && edit.canUsePureEvents()) {
-          runEventsEdit(edit, [{ type: "JoinAdded", fromId, toId }]);
-          return { fromId, toId };
-        }
         const pairs = (edit.session.root.dataset.joins || "").split(",").map((s) => s.trim()).filter(Boolean);
         const pair = fromId + ":" + toId;
         if (!pairs.includes(pair)) pairs.push(pair);
@@ -624,15 +900,22 @@
         return { fromId, toId };
       }
       case "edit_set_joins": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const targetId = String(p.targetId || "").trim();
-        const target = document.getElementById(targetId);
-        if (!target) throw new Error("Target card not found: " + targetId);
+        if (!targetId) throw new Error("targetId is required.");
         const srcIds = Array.isArray(p.sourceIds) ? p.sourceIds.map(String) : [];
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          const toCard = st.cardsById && st.cardsById[targetId];
+          if (!toCard) throw new Error("Target card not found: " + targetId);
+          for (const sid of srcIds) {
+            validateCanonicalJoinInState(st, st.cardsById && st.cardsById[sid], toCard, srcIds);
+          }
           runEventsEdit(edit, [{ type: "JoinsSet", targetId, sourceIds: srcIds }]);
-          return { targetId, sourceIds: srcIds };
+          return { targetId, sourceIds: srcIds, appliedCursor: edit.session.cursor };
         }
+        const target = document.getElementById(targetId);
+        if (!target) throw new Error("Target card not found: " + targetId);
         if (target.classList.contains("rmo")) edit.setRmoJoins(target, srcIds);
         else if (target.classList.contains("scr")) edit.setScrJoins(target, srcIds);
         else throw new Error("Target card must be an RMO or SCR.");
@@ -650,7 +933,7 @@
         }
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "MapAdded", slc, text }]);
-          return { slc, text, cursor: edit.session.cursor };
+          return { slc, text, cursor: edit.session.cursor, appliedCursor: edit.session.cursor };
         }
         const cell = edit.session.board.querySelector(`.cell.mba[data-slc="${slc}"]`);
         if (!cell) throw new Error("MBA cell not found for slice " + slc);
@@ -662,6 +945,18 @@
         edit.retileNow();
         notifyBoardChanged();
         return { slc, text };
+      }
+      case "export_events": {
+        const edit = window.emdEdit;
+        const head = edit && typeof edit.currentHead === "function" ? edit.currentHead() : null;
+        const all = head && Array.isArray(head.events) ? head.events : [];
+        const cur = edit && edit.session && Number.isFinite(edit.session.cursor) ? edit.session.cursor : all.length;
+        return {
+          headId: edit && edit.session && edit.session.history ? edit.session.history.headId : "main",
+          cursor: cur,
+          total: all.length,
+          events: all.slice(0, Math.max(0, Math.min(cur, all.length))),
+        };
       }
       case "list_events": {
         const edit = window.emdEdit;
@@ -743,159 +1038,205 @@
         if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
           throw new Error("add_command_slice requires an event-sourced board store.");
         }
-        const { board, root } = edit.session;
+        const { board } = edit.session;
         const commandTitle = String(p.commandTitle || "").trim();
         if (!commandTitle) throw new Error("commandTitle is required.");
         const screenTitle = String(p.screenTitle || commandTitle);
         const eventTitle = String(p.eventTitle || commandTitle + " Done");
-        const wfls = edit.wflList(board);
-        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
-        const owner = wfls[wflIndex] || null;
-        const insertAt = Number.isFinite(Number(p.at))
-          ? Number(p.at)
-          : owner
-            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
-            : edit.sliceCount(root) + 1;
+        const curState = projectCurrentState(edit);
+        const target = resolveMacroTarget(curState, p);
         const evs = [];
-        let targetWfl = wflIndex;
-        if (!owner) {
-          targetWfl = 0;
-          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+        if (target.needNewWfl) {
+          evs.push({ type: "WorkflowAdded", goal: String(p.workflowGoal || "Workflow 1") });
         }
-        const firstUba = api.listUsers()[0]?.lane || "";
-        const firstLba = api.listServices()[0]?.lane || "";
-        let userLane = p.userLane ? String(p.userLane) : firstUba;
+        const firstUba = curState.usrs && curState.usrs[0] ? curState.usrs[0].lane : api.listUsers()[0]?.lane || "";
+        const firstLba = curState.svcs && curState.svcs[0] ? curState.svcs[0].lane : api.listServices()[0]?.lane || "";
+        let userLane = p.userLane ? String(p.userLane).trim() : firstUba;
         if (!userLane) {
           userLane = "user";
           evs.push({ type: "UserAdded", name: "User" });
         }
-        let serviceLane = p.serviceLane ? String(p.serviceLane) : firstLba;
+        let serviceLane = p.serviceLane ? String(p.serviceLane).trim() : firstLba;
         if (!serviceLane) {
           serviceLane = "service";
           evs.push({ type: "ServiceAdded", name: "Service" });
         }
         const props = normalizeProps(p.props);
+        const collections = normalizeCollections(p.collections);
+        const scrWire = buildWireFromParams(p, "com-data", commandTitle);
         const scrId = edit.uniqueId(board, "scr", screenTitle);
         const comId = edit.uniqueId(board, "com", commandTitle);
         const evtId = edit.uniqueId(board, "evt", eventTitle);
         evs.push(
-          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "com", at: insertAt, autoPlaceholder: false },
-          { type: "CardAdded", id: scrId, slc: insertAt, band: "uba", lane: userLane, kind: "scr", title: screenTitle, props: [], collections: [] },
-          { type: "CardAdded", id: comId, slc: insertAt, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
-          { type: "CardAdded", id: evtId, slc: insertAt, band: "lba", lane: serviceLane, kind: "evt", title: eventTitle, props, collections: [] },
-          { type: "JoinAdded", fromId: scrId, toId: comId },
-          { type: "JoinAdded", fromId: comId, toId: evtId }
+          { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "com", at: target.insertAt, autoPlaceholder: false },
+          {
+            type: "CardAdded",
+            id: scrId,
+            slc: target.insertAt,
+            band: "uba",
+            lane: userLane,
+            kind: "scr",
+            title: screenTitle,
+            props: [],
+            collections: [],
+            wire: scrWire,
+          },
+          { type: "CardAdded", id: comId, slc: target.insertAt, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections },
+          { type: "CardAdded", id: evtId, slc: target.insertAt, band: "lba", lane: serviceLane, kind: "evt", title: eventTitle, props, collections: [] }
         );
+        appendAnnotationEvents(evs, target.insertAt, null, p);
         runEventsEdit(edit, evs);
-        return { slc: insertAt, scrId, comId, evtId, cursor: edit.session.cursor };
+        const nextState = projectCurrentState(edit);
+        return {
+          slc: target.insertAt,
+          slcLabel: stateSliceLabel(nextState, target.insertAt),
+          scrId,
+          comId,
+          evtId,
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+          sliceCount: nextState.slices,
+          workflowCount: (nextState.wfls || []).length,
+        };
       }
       case "add_read_model_slice": {
         const edit = requireEdit(p);
         if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
           throw new Error("add_read_model_slice requires an event-sourced board store.");
         }
-        const { board, root } = edit.session;
+        const { board } = edit.session;
         const rmoTitle = String(p.rmoTitle || "").trim();
         if (!rmoTitle) throw new Error("rmoTitle is required.");
-        const wfls = edit.wflList(board);
-        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
-        const owner = wfls[wflIndex] || null;
-        const insertAt = Number.isFinite(Number(p.at))
-          ? Number(p.at)
-          : owner
-            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
-            : edit.sliceCount(root) + 1;
-        const evs = [];
-        let targetWfl = wflIndex;
-        if (!owner) {
-          targetWfl = 0;
-          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
-        }
+        const curState = projectCurrentState(edit);
+        const target = resolveMacroTarget(curState, p);
         const props = normalizeProps(p.props);
+        const collections = normalizeCollections(p.collections);
         const rmoId = edit.uniqueId(board, "rmo", rmoTitle);
+        const srcIds = Array.isArray(p.sourceEventIds) ? p.sourceEventIds.map(String) : [];
+        const virtualRmo = { id: rmoId, slc: target.insertAt, kind: "rmo", title: rmoTitle };
+        for (const srcId of srcIds) {
+          validateCanonicalJoinInState(curState, curState.cardsById && curState.cardsById[srcId], virtualRmo, srcIds);
+        }
+        const evs = [];
+        if (target.needNewWfl) {
+          evs.push({ type: "WorkflowAdded", goal: String(p.workflowGoal || "Workflow 1") });
+        }
         evs.push(
-          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "rmo", at: insertAt, autoPlaceholder: false },
-          { type: "CardAdded", id: rmoId, slc: insertAt, band: "mba", lane: "", kind: "rmo", title: rmoTitle, props, collections: [] }
+          { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "rmo", at: target.insertAt, autoPlaceholder: false },
+          { type: "CardAdded", id: rmoId, slc: target.insertAt, band: "mba", lane: "", kind: "rmo", title: rmoTitle, props, collections }
         );
-        for (const srcId of Array.isArray(p.sourceEventIds) ? p.sourceEventIds : []) {
-          evs.push({ type: "JoinAdded", fromId: String(srcId), toId: rmoId });
+        for (const srcId of srcIds) {
+          evs.push({ type: "JoinAdded", fromId: srcId, toId: rmoId });
         }
         let scrId = null;
         if (p.screenTitle) {
-          let userLane = p.userLane ? String(p.userLane) : api.listUsers()[0]?.lane || "";
+          const firstUba = curState.usrs && curState.usrs[0] ? curState.usrs[0].lane : api.listUsers()[0]?.lane || "";
+          let userLane = p.userLane ? String(p.userLane).trim() : firstUba;
           if (!userLane) {
             userLane = "user";
             evs.push({ type: "UserAdded", name: "User" });
           }
+          const scrWire = buildWireFromParams(p, "", "");
           scrId = edit.uniqueId(board, "scr", String(p.screenTitle));
-          evs.push(
-            { type: "CardAdded", id: scrId, slc: insertAt, band: "uba", lane: userLane, kind: "scr", title: String(p.screenTitle), props: [], collections: [] },
-            { type: "JoinAdded", fromId: rmoId, toId: scrId }
-          );
+          evs.push({
+            type: "CardAdded",
+            id: scrId,
+            slc: target.insertAt,
+            band: "uba",
+            lane: userLane,
+            kind: "scr",
+            title: String(p.screenTitle),
+            props: [],
+            collections: [],
+            wire: scrWire,
+          });
         }
+        appendAnnotationEvents(evs, target.insertAt, rmoId, p);
         runEventsEdit(edit, evs);
-        return { slc: insertAt, rmoId, scrId, cursor: edit.session.cursor };
+        const nextState = projectCurrentState(edit);
+        return {
+          slc: target.insertAt,
+          slcLabel: stateSliceLabel(nextState, target.insertAt),
+          rmoId,
+          scrId,
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+          sliceCount: nextState.slices,
+          workflowCount: (nextState.wfls || []).length,
+        };
       }
       case "add_processor_unit": {
         const edit = requireEdit(p);
         if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
           throw new Error("add_processor_unit requires an event-sourced board store.");
         }
-        const { board, root } = edit.session;
+        const { board } = edit.session;
         const processorTitle = String(p.processorTitle || "").trim();
         const commandTitle = String(p.commandTitle || "").trim();
         if (!processorTitle || !commandTitle) throw new Error("processorTitle and commandTitle are required.");
         const todoTitle = String(p.todoTitle || "Pending " + processorTitle);
         const eventTitle = String(p.eventTitle || commandTitle + " Done");
-        const wfls = edit.wflList(board);
-        const wflIndex = Number.isFinite(Number(p.wflIndex)) ? Number(p.wflIndex) : Math.max(0, wfls.length - 1);
-        const owner = wfls[wflIndex] || null;
-        const insertAt = Number.isFinite(Number(p.at))
-          ? Number(p.at)
-          : owner
-            ? (parseInt(owner.dataset.slc, 10) || 1) + (parseInt(owner.dataset.span || "1", 10) || 1)
-            : edit.sliceCount(root) + 1;
-        const evs = [];
-        let targetWfl = wflIndex;
-        if (!owner) {
-          targetWfl = 0;
-          evs.push({ type: "WorkflowAdded", goal: "New workflow" });
+        const curState = projectCurrentState(edit);
+        const target = resolveMacroTarget(curState, p);
+        const rmoId = edit.uniqueId(board, "rmo", todoTitle);
+        const srcIds = Array.isArray(p.sourceEventIds) ? p.sourceEventIds.map(String) : [];
+        const virtualRmo = { id: rmoId, slc: target.insertAt, kind: "rmo", title: todoTitle };
+        for (const srcId of srcIds) {
+          validateCanonicalJoinInState(curState, curState.cardsById && curState.cardsById[srcId], virtualRmo, srcIds);
         }
-        let userLane = p.userLane ? String(p.userLane) : api.listUsers()[0]?.lane || "";
+        const evs = [];
+        if (target.needNewWfl) {
+          evs.push({ type: "WorkflowAdded", goal: String(p.workflowGoal || "Workflow 1") });
+        }
+        const firstUba = curState.usrs && curState.usrs[0] ? curState.usrs[0].lane : api.listUsers()[0]?.lane || "";
+        const firstLba = curState.svcs && curState.svcs[0] ? curState.svcs[0].lane : api.listServices()[0]?.lane || "";
+        let userLane = p.userLane ? String(p.userLane).trim() : firstUba;
         if (!userLane) {
           userLane = "system";
           evs.push({ type: "UserAdded", name: "System" });
         }
-        let svcLane = p.targetServiceLane ? String(p.targetServiceLane) : api.listServices()[0]?.lane || "";
+        let svcLane = p.targetServiceLane ? String(p.targetServiceLane).trim() : firstLba;
         if (!svcLane) {
           svcLane = "service";
           evs.push({ type: "ServiceAdded", name: "Service" });
         }
         const props = normalizeProps(p.props);
-        const rmoId = edit.uniqueId(board, "rmo", todoTitle);
+        const proProps = normalizeProps(p.proProps);
+        const collections = normalizeCollections(p.collections);
         const proLId = edit.uniqueId(board, "pro", processorTitle + "-l");
         const proRId = edit.uniqueId(board, "pro", processorTitle + "-r");
         const comId = edit.uniqueId(board, "com", commandTitle);
         const evtId = edit.uniqueId(board, "evt", eventTitle);
         evs.push(
-          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "rmo", at: insertAt, autoPlaceholder: false },
-          { type: "SliceAdded", wflIndex: targetWfl, sliceType: "com", at: insertAt + 1, autoPlaceholder: false },
-          { type: "CardAdded", id: rmoId, slc: insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props, collections: [] },
-          { type: "CardAdded", id: proLId, slc: insertAt, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: [], collections: [] },
-          { type: "CardAdded", id: proRId, slc: insertAt + 1, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: [], collections: [] },
-          { type: "CardAdded", id: comId, slc: insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
-          { type: "CardAdded", id: evtId, slc: insertAt + 1, band: "lba", lane: svcLane, kind: "evt", title: eventTitle, props, collections: [] }
+          { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "rmo", at: target.insertAt, autoPlaceholder: false },
+          { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "com", at: target.insertAt + 1, autoPlaceholder: false },
+          { type: "CardAdded", id: rmoId, slc: target.insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props, collections },
+          { type: "CardAdded", id: proLId, slc: target.insertAt, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
+          { type: "CardAdded", id: proRId, slc: target.insertAt + 1, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
+          { type: "CardAdded", id: comId, slc: target.insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
+          { type: "CardAdded", id: evtId, slc: target.insertAt + 1, band: "lba", lane: svcLane, kind: "evt", title: eventTitle, props, collections: [] }
         );
-        for (const srcId of Array.isArray(p.sourceEventIds) ? p.sourceEventIds : []) {
-          evs.push({ type: "JoinAdded", fromId: String(srcId), toId: rmoId });
+        for (const srcId of srcIds) {
+          evs.push({ type: "JoinAdded", fromId: srcId, toId: rmoId });
         }
-        evs.push(
-          { type: "JoinAdded", fromId: rmoId, toId: proLId },
-          { type: "JoinAdded", fromId: proRId, toId: comId },
-          { type: "JoinAdded", fromId: comId, toId: evtId }
-        );
+        appendAnnotationEvents(evs, target.insertAt + 1, rmoId, p);
         runEventsEdit(edit, evs);
-        return { slc: insertAt, rightSlc: insertAt + 1, rmoId, proLeftId: proLId, proRightId: proRId, comId, evtId, cursor: edit.session.cursor };
+        const nextState = projectCurrentState(edit);
+        return {
+          slc: target.insertAt,
+          rightSlc: target.insertAt + 1,
+          slcLabel: stateSliceLabel(nextState, target.insertAt),
+          rightSlcLabel: stateSliceLabel(nextState, target.insertAt + 1),
+          rmoId,
+          proLeftId: proLId,
+          proRightId: proRId,
+          comId,
+          evtId,
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+          sliceCount: nextState.slices,
+          workflowCount: (nextState.wfls || []).length,
+        };
       }
       default:
         throw new Error("Unknown MCP bridge method: " + method);

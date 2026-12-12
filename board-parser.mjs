@@ -363,22 +363,29 @@ export function analyzeHtml(html) {
     }
   }
 
-  // WFLs
+  // WFLs (skip empty/filler cells without span or goal text)
   const wfls = boardKids
-    .filter((c) => hasClass(c, "wfl"))
+    .filter((c) => hasClass(c, "wfl") && (c.attrs["data-span"] != null || cleanText(c)))
     .map((w, i) => {
       const start = parseInt(w.attrs["data-slc"] || "1", 10) || 1;
       const span = parseInt(w.attrs["data-span"] || "1", 10) || 1;
+      const end = start + span - 1;
       const spanEl = childEls(w).find((c) => c.tag === "span") || w;
       return {
         n: i + 1,
         goal: cleanText(spanEl),
         start,
-        end: start + span - 1,
+        end,
         span,
+        startLabel: (i + 1) + ".1",
+        endLabel: (i + 1) + "." + span,
       };
     });
   const wflFor = (slc) => wfls.find((w) => slc >= w.start && slc <= w.end) || null;
+  const slcLbl = (slc) => {
+    const w = wflFor(slc);
+    return w ? w.n + "." + (slc - w.start + 1) : String(slc);
+  };
 
   // Index byId and bySlice
   const byId = new Map();
@@ -452,12 +459,14 @@ export function analyzeHtml(html) {
   const cards = [];
   const sliceMeta = [];
   for (let s = 1; s <= slices; s++) {
+    const sLbl = slcLbl(s);
     for (const a of ubaBySlc[s]) {
       cards.push({
         id: a.attrs.id || "",
         kind: kindOf(a).toUpperCase(),
         title: cardTitle(a),
         slc: s,
+        slcLabel: sLbl,
         lane: a._usrLane || "",
         props: propPairs(a),
         collections: collections(a),
@@ -470,6 +479,7 @@ export function analyzeHtml(html) {
         kind: kindOf(a).toUpperCase(),
         title: cardTitle(a),
         slc: s,
+        slcLabel: sLbl,
         lane: "",
         props: propPairs(a),
         collections: collections(a),
@@ -482,6 +492,7 @@ export function analyzeHtml(html) {
         kind: kindOf(a).toUpperCase(),
         title: cardTitle(a),
         slc: s,
+        slcLabel: sLbl,
         lane: a._svcLane || "",
         props: propPairs(a),
         collections: collections(a),
@@ -494,6 +505,7 @@ export function analyzeHtml(html) {
     const wfl = wflFor(s);
     sliceMeta.push({
       slc: s,
+      slcLabel: sLbl,
       type: hasCom ? "COM" : hasRmo ? "RMO" : "NAV",
       hasErr,
       wfl: wfl ? wfl.n : null,
@@ -521,7 +533,9 @@ export function analyzeHtml(html) {
       fromTitle: cardTitle(fromEl),
       toTitle: cardTitle(toEl),
       fromSlc: fs,
+      fromSlcLabel: slcLbl(fs),
       toSlc: ts,
+      toSlcLabel: slcLbl(ts),
       band: fk === "rmo" && tk === "scr" && ts > fs ? "upper" : "lower",
       fromEl,
       toEl,
@@ -542,6 +556,7 @@ export function analyzeHtml(html) {
     svcLanes,
     wfls,
     wflFor,
+    slcLbl,
     mbaBySlc,
     lbaBySlc,
     ubaBySlc,
@@ -857,6 +872,7 @@ export function getAst(html) {
     svcs,
     wfls,
     wflFor,
+    slcLbl,
     mbaBySlc,
     lbaBySlc,
     ubaBySlc,
@@ -922,7 +938,7 @@ export function getAst(html) {
           const parsed = parseMap(cleanText(m));
           mapCat.push({
             ...parsed,
-            on: "COM " + t + " → " + (to ? kindOf(to).toUpperCase() + " " + cardTitle(to) : "?") + " (SLC" + s + ")",
+            on: "COM " + t + " → " + (to ? kindOf(to).toUpperCase() + " " + cardTitle(to) : "?") + " (SLC" + slcLbl(s) + ")",
           });
         });
       }
@@ -939,7 +955,7 @@ export function getAst(html) {
         });
         mapsBySlc[s].forEach((m) => {
           const parsed = parseMap(cleanText(m));
-          mapCat.push({ ...parsed, on: "→ RMO " + t + " (SLC" + s + ")" });
+          mapCat.push({ ...parsed, on: "→ RMO " + t + " (SLC" + slcLbl(s) + ")" });
         });
       }
     }
@@ -960,7 +976,7 @@ export function getAst(html) {
         const fromCom = mbaBySlc[s].find((a) => kindOf(a) === "com");
         errCat.set(t, {
           title: t,
-          on: fromCom ? "COM " + cardTitle(fromCom) + " (SLC" + s + ")" : "SLC" + s,
+          on: fromCom ? "COM " + cardTitle(fromCom) + " (SLC" + slcLbl(s) + ")" : "SLC" + slcLbl(s),
           to: "",
           slc: s,
         });
@@ -971,7 +987,7 @@ export function getAst(html) {
   const arrows = [];
   for (const j of joins) {
     arrows.push(
-      j.fromKind + " " + j.fromTitle + " (SLC" + j.fromSlc + ") → " + j.toKind + " " + j.toTitle + " (SLC" + j.toSlc + ")"
+      j.fromKind + " " + j.fromTitle + " (SLC" + slcLbl(j.fromSlc) + ") → " + j.toKind + " " + j.toTitle + " (SLC" + slcLbl(j.toSlc) + ")"
     );
     if (j.fromKind === "EVT" && j.toKind === "RMO") {
       if (evtCat.has(j.fromTitle) && !evtCat.get(j.fromTitle).to.includes("RMO " + j.toTitle)) {
@@ -985,7 +1001,7 @@ export function getAst(html) {
       rmoCat.get(j.fromTitle).to = "SCR " + j.toTitle;
     }
     if (j.fromKind === "ERR" && j.toKind === "SCR" && errCat.has(j.fromTitle)) {
-      errCat.get(j.fromTitle).to = "SCR " + j.toTitle + " (SLC" + j.toSlc + ")";
+      errCat.get(j.fromTitle).to = "SCR " + j.toTitle + " (SLC" + slcLbl(j.toSlc) + ")";
       const com = mbaBySlc[errCat.get(j.fromTitle).slc]?.find((a) => kindOf(a) === "com");
       if (com && comCat.has(cardTitle(com))) {
         const c = comCat.get(cardTitle(com));
@@ -1049,7 +1065,7 @@ export function getAst(html) {
   out.push("");
   out.push("**WFLs:**");
   if (!wfls.length) out.push("(none)");
-  wfls.forEach((w) => out.push("- WFL" + w.n + " " + w.goal + ": SLC" + w.start + "–SLC" + w.end));
+  wfls.forEach((w) => out.push("- WFL" + w.n + " " + w.goal + ": SLC" + slcLbl(w.start) + "–SLC" + slcLbl(w.end)));
 
   out.push("");
   out.push("**MAPs:**");
@@ -1064,7 +1080,7 @@ export function getAst(html) {
   out.push("");
   out.push("**Diagram:**");
   out.push("");
-  out.push("| | " + Array.from({ length: slices }, (_, i) => "SLC" + (i + 1)).join(" | ") + " |");
+  out.push("| | " + Array.from({ length: slices }, (_, i) => "SLC" + slcLbl(i + 1)).join(" | ") + " |");
   out.push("|" + Array.from({ length: slices + 1 }, () => "---").join("|") + "|");
 
   const wflRow = ["| **WFL** |"];
@@ -1122,9 +1138,9 @@ export function getAst(html) {
 
   out.push("");
   out.push("**Slice types:**");
-  const comS = info.sliceMeta.filter((m) => m.type === "COM").map((m) => (m.hasErr ? "SLC" + m.slc + " (ERR)" : "SLC" + m.slc));
-  const rmoS = info.sliceMeta.filter((m) => m.type === "RMO").map((m) => "SLC" + m.slc);
-  const navS = info.sliceMeta.filter((m) => m.type === "NAV").map((m) => "SLC" + m.slc);
+  const comS = info.sliceMeta.filter((m) => m.type === "COM").map((m) => (m.hasErr ? "SLC" + (m.slcLabel || m.slc) + " (ERR)" : "SLC" + (m.slcLabel || m.slc)));
+  const rmoS = info.sliceMeta.filter((m) => m.type === "RMO").map((m) => "SLC" + (m.slcLabel || m.slc));
+  const navS = info.sliceMeta.filter((m) => m.type === "NAV").map((m) => "SLC" + (m.slcLabel || m.slc));
   if (comS.length) out.push("- COM slices: " + comS.join(", "));
   if (rmoS.length) out.push("- RMO slices: " + rmoS.join(", "));
   if (navS.length) out.push("- NAV slices: " + navS.join(", "));
@@ -1138,12 +1154,12 @@ export function getAst(html) {
   out.push("**Properties:**");
   out.push("");
   wfls.forEach((w) => {
-    out.push("**WFL" + w.n + " " + w.goal + " (SLC" + w.start + "–SLC" + w.end + ")**");
+    out.push("**WFL" + w.n + " " + w.goal + " (SLC" + slcLbl(w.start) + "–SLC" + slcLbl(w.end) + ")**");
     out.push("");
     for (let s = w.start; s <= w.end; s++) {
       const m = info.sliceMeta[s - 1];
       const kindLbl = m.type === "COM" ? (m.hasErr ? "COM slice, ERR" : "COM slice") : m.type === "RMO" ? "RMO slice" : "NAV slice";
-      out.push("**SLC" + s + " (" + kindLbl + ")**");
+      out.push("**SLC" + slcLbl(s) + " (" + kindLbl + ")**");
       ubaBySlc[s].forEach((a) => {
         const who = a._usr ? " (" + a._usr.replace(/\s*\(.*$/, "").trim() + ")" : "";
         const pairs = kindOf(a) === "pro" ? propPairs(a) : [];
