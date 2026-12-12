@@ -754,6 +754,11 @@
           ? String(p.id)
           : edit.uniqueId(edit.session.board, kind, title);
         const props = normalizeProps(p.props);
+        if (kind === "scr" && props.length) {
+          throw new Error(
+            "SCR cards store example data in their wireframe ('wire' or macro 'screenFields'), not in card 'props'."
+          );
+        }
         const collections = normalizeCollections(p.collections);
         const wire = p.wire && typeof p.wire === "object" ? p.wire : undefined;
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
@@ -771,7 +776,7 @@
               wire,
             },
           ]);
-          return { id, slc, band, lane, kind, title };
+          return { id, slc, band, lane, kind, title, appliedCursor: edit.session.cursor };
         }
         const cellSelector =
           band === "mba"
@@ -802,6 +807,11 @@
         if (!el) throw new Error("Card not found: " + cardId);
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           const evs = [];
+          if (el.classList.contains("scr") && Array.isArray(p.props) && normalizeProps(p.props).length) {
+            throw new Error(
+              "SCR cards store example data in their wireframe ('wire' or macro 'screenFields'), not in card 'props'."
+            );
+          }
           if (typeof p.title === "string") {
             evs.push({ type: "CardRenamed", cardId, title: p.title });
           }
@@ -823,9 +833,15 @@
           }
           if (!evs.length) throw new Error("No update fields specified.");
           runEventsEdit(edit, evs);
-          return { cardId, updatedEvents: evs.length };
+          return { cardId, updatedEvents: evs.length, appliedCursor: edit.session.cursor };
         }
         edit.beginDraft();
+        if (el.classList.contains("scr") && Array.isArray(p.props) && normalizeProps(p.props).length) {
+          edit.endDraft(false);
+          throw new Error(
+            "SCR cards store example data in their wireframe ('wire' or macro 'screenFields'), not in card 'props'."
+          );
+        }
         if (typeof p.title === "string") {
           const hdr = el.classList.contains("scr")
             ? el.querySelector(".screen-bar")
@@ -945,6 +961,45 @@
         edit.retileNow();
         notifyBoardChanged();
         return { slc, text };
+      }
+      case "edit_add_gwt": {
+        const edit = requireEdit(p);
+        if (!edit.canUsePureEvents || !edit.canUsePureEvents()) {
+          throw new Error("edit_add_gwt requires an event-sourced board store.");
+        }
+        const st = projectCurrentState(edit);
+        const slc = Number(p.slc);
+        if (!Number.isInteger(slc) || slc < 1 || slc > (st.slices || 0)) {
+          throw new Error(`Invalid slc ${p.slc}; valid range is 1..${st.slices || 0}.`);
+        }
+        const rawInput = Array.isArray(p.cards)
+          ? p.cards
+          : Array.isArray(p.gwt)
+            ? p.gwt
+            : p.given || p.when || p.then
+              ? [{ given: p.given, when: p.when, then: p.then }]
+              : [];
+        const cards = normalizeGwtCards(rawInput);
+        if (!cards.length) {
+          throw new Error("Provide non-empty gwt ([{given, when, then}]) or cards ([{kind, title, props}]).");
+        }
+        runEventsEdit(edit, [
+          {
+            type: "GwtTimelineAdded",
+            slc,
+            isEmd: !!p.isEmd,
+            rmoId: p.rmoId ? String(p.rmoId) : "",
+            cards,
+          },
+        ]);
+        const nextSt = projectCurrentState(edit);
+        return {
+          slc,
+          slcLabel: stateSliceLabel(nextSt, slc),
+          cardCount: cards.length,
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "export_events": {
         const edit = window.emdEdit;
@@ -1201,6 +1256,7 @@
           evs.push({ type: "ServiceAdded", name: "Service" });
         }
         const props = normalizeProps(p.props);
+        const todoProps = Array.isArray(p.todoProps) ? normalizeProps(p.todoProps) : props;
         const proProps = normalizeProps(p.proProps);
         const collections = normalizeCollections(p.collections);
         const proLId = edit.uniqueId(board, "pro", processorTitle + "-l");
@@ -1210,7 +1266,7 @@
         evs.push(
           { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "rmo", at: target.insertAt, autoPlaceholder: false },
           { type: "SliceAdded", wflIndex: target.targetWfl, sliceType: "com", at: target.insertAt + 1, autoPlaceholder: false },
-          { type: "CardAdded", id: rmoId, slc: target.insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props, collections },
+          { type: "CardAdded", id: rmoId, slc: target.insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props: todoProps, collections },
           { type: "CardAdded", id: proLId, slc: target.insertAt, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
           { type: "CardAdded", id: proRId, slc: target.insertAt + 1, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
           { type: "CardAdded", id: comId, slc: target.insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
@@ -1320,9 +1376,18 @@
 
   function install() {
     if (session) return;
-    const onModulesChanged = () => sendCapabilities();
+    const syncBadge = () =>
+      updateLiveBadge(!!(session && session.ws && session.ws.readyState === WebSocket.OPEN));
+    const onModulesChanged = () => {
+      sendCapabilities();
+      syncBadge();
+    };
+    const onDocClick = () => setTimeout(syncBadge, 0);
     window.addEventListener("emd:modules-changed", onModulesChanged);
-    session = { stopped: false, ws: null, timer: 0, delayMs: 1500, onModulesChanged };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("click", onDocClick);
+    }
+    session = { stopped: false, ws: null, timer: 0, delayMs: 1500, onModulesChanged, onDocClick };
     connect();
   }
 
@@ -1332,6 +1397,9 @@
     if (session.timer) clearTimeout(session.timer);
     if (session.onModulesChanged) {
       window.removeEventListener("emd:modules-changed", session.onModulesChanged);
+    }
+    if (session.onDocClick && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("click", session.onDocClick);
     }
     if (session.ws) {
       try {

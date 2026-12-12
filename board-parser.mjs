@@ -914,6 +914,138 @@ export function getAst(html) {
     return head + side;
   }
 
+  function hasAncestor(node, pred) {
+    let cur = node && node.parent;
+    while (cur && isEl(cur)) {
+      if (pred(cur)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  function scrWireLines(card, who) {
+    const outLines = [];
+    outLines.push("- SCR " + cardTitle(card) + who + ":");
+    const wire = findFirst(card, (n) => hasClass(n, "wire"));
+    if (!wire) return outLines;
+    const areas = findAll(wire, (n) => n.tag === "fieldset" && hasClass(n, "area"));
+    if (areas.length) {
+      areas.forEach((area) => {
+        const legendEl = childEls(area).find((c) => c.tag === "legend");
+        const legend = (legendEl ? cleanText(legendEl) : "") || "area";
+        const bits = [];
+        findAll(
+          area,
+          (el) =>
+            el.tag === "label" ||
+            (el.tag === "p" && hasClass(el, "label")) ||
+            el.tag === "button" ||
+            (el.tag === "td" && el.attrs["data-prop"] != null) ||
+            (el.tag === "span" && el.attrs["data-prop"] != null)
+        ).forEach((el) => {
+          if (el.tag === "button") {
+            bits.push("button " + cleanText(el));
+            return;
+          }
+          if (el.tag === "span") {
+            if (hasAncestor(el, (p) => p.tag === "label" || (p.tag === "p" && hasClass(p, "label")) || p.tag === "td")) {
+              return;
+            }
+            const prop = (el.attrs["data-prop"] || "").trim();
+            const val = cleanText(el);
+            bits.push((prop || "field") + (val !== "" && val !== prop ? " = " + val : ""));
+            return;
+          }
+          if (el.tag === "p" && hasClass(el, "label")) {
+            const span = findFirst(el, (c) => c.attrs && c.attrs["data-prop"] != null);
+            const prop = span ? (span.attrs["data-prop"] || "").trim() : "";
+            const val = span ? cleanText(span) : "";
+            const full = cleanText(el);
+            const rawCap = (span && val ? full.slice(0, full.length - val.length) : full)
+              .replace(/:\s*$/, "")
+              .trim();
+            const cap = prop && rawCap.toLowerCase() !== prop.toLowerCase() ? rawCap : "";
+            if (cap && prop) {
+              bits.push(cap + " (" + prop + ")" + (val !== "" ? " = " + val : ""));
+            } else {
+              bits.push((prop || rawCap || "field") + (val !== "" ? " = " + val : ""));
+            }
+            return;
+          }
+          if (el.tag === "label") {
+            const input = findFirst(el, (c) => c.tag === "input" || c.tag === "select" || c.tag === "textarea");
+            const prop = input ? (input.attrs["data-prop"] || "").trim() : "";
+            let val = "";
+            if (input && input.tag === "input") val = String(input.attrs.value || "").trim();
+            else if (input && input.tag === "select") {
+              const opt = findFirst(input, (o) => o.tag === "option" && o.attrs.selected != null) || findFirst(input, (o) => o.tag === "option");
+              val = opt ? cleanText(opt) : "";
+            }
+            const labelBits = cleanText(el);
+            const label = (prop ? labelBits.replace(new RegExp("\\b" + prop + "\\b", "i"), "").trim() : labelBits) || prop || "field";
+            bits.push(label + (prop ? " (" + prop + ")" : "") + (val !== "" ? " = " + val : ""));
+            return;
+          }
+          if (el.tag === "td") {
+            const prop = (el.attrs["data-prop"] || "").trim();
+            const val = cleanText(el);
+            bits.push((prop || "field") + (val !== "" ? " = " + val : ""));
+          }
+        });
+        outLines.push("  - area " + legend + ": " + (bits.length ? bits.join("; ") : "(empty)"));
+      });
+      return outLines;
+    }
+    const bits = [];
+    findAll(wire, (el) => (el.attrs && el.attrs["data-prop"] != null) || el.tag === "button").forEach((el) => {
+      if (el.tag === "button") {
+        bits.push("button " + cleanText(el));
+        return;
+      }
+      const prop = (el.attrs["data-prop"] || "").trim();
+      const val =
+        el.tag === "input"
+          ? String(el.attrs.value || "").trim()
+          : cleanText(el);
+      let cap = "";
+      if (el.parent && el.parent.tag === "p" && hasClass(el.parent, "label")) {
+        const full = cleanText(el.parent);
+        const rawCap = (val ? full.slice(0, full.length - val.length) : full).replace(/:\s*$/, "").trim();
+        if (rawCap && rawCap.toLowerCase() !== prop.toLowerCase()) cap = rawCap;
+      }
+      bits.push((cap ? cap + " (" + prop + ")" : prop) + (val !== "" ? " = " + val : ""));
+    });
+    if (bits.length) outLines.push("  - " + bits.join("; "));
+    return outLines;
+  }
+
+  function gwtCellLines(cell) {
+    const outLines = [];
+    if (!cell) return outLines;
+    const timelines = findAll(cell, (n) => hasClass(n, "timeline"));
+    if (!timelines.length) {
+      const cards = childEls(cell).filter((n) => n.tag === "article");
+      if (!cards.length) return outLines;
+      outLines.push("- GWT timeline:");
+      cards.forEach((c) => outLines.push("  " + cardLine(kindOf(c), c, "")));
+      return outLines;
+    }
+    timelines.forEach((tl, i) => {
+      const isEmd = hasClass(tl, "emd-gwt");
+      const id = (tl.attrs && tl.attrs.id) || "";
+      const label = isEmd
+        ? "EMD GWT timeline" + (id ? " (" + id + ")" : "")
+        : timelines.length > 1
+          ? "GWT timeline " + String.fromCharCode(65 + i)
+          : "GWT timeline";
+      outLines.push("- " + label + ":");
+      childEls(tl)
+        .filter((n) => n.tag === "article")
+        .forEach((c) => outLines.push("  " + cardLine(kindOf(c), c, "")));
+    });
+    return outLines;
+  }
+
   const comCat = new Map();
   const evtCat = new Map();
   const rmoCat = new Map();
@@ -1162,9 +1294,13 @@ export function getAst(html) {
       out.push("**SLC" + slcLbl(s) + " (" + kindLbl + ")**");
       ubaBySlc[s].forEach((a) => {
         const who = a._usr ? " (" + a._usr.replace(/\s*\(.*$/, "").trim() + ")" : "";
-        const pairs = kindOf(a) === "pro" ? propPairs(a) : [];
-        const propTail = pairs.length ? ": " + pairs.map((p) => p.name + (p.value ? " = " + p.value : "")).join(", ") : "";
-        out.push("- " + kindOf(a).toUpperCase() + " " + cardTitle(a) + who + propTail);
+        if (kindOf(a) === "scr") {
+          scrWireLines(a, who).forEach((l) => out.push(l));
+        } else {
+          const pairs = kindOf(a) === "pro" ? propPairs(a) : [];
+          const propTail = pairs.length ? ": " + pairs.map((p) => p.name + (p.value ? " = " + p.value : "")).join(", ") : "";
+          out.push("- " + kindOf(a).toUpperCase() + " " + cardTitle(a) + who + propTail);
+        }
       });
       mbaBySlc[s].forEach((a) => {
         out.push(cardLine(kindOf(a), a, kindOf(a) === "rmo" ? svcs[0] || "" : ""));
@@ -1176,6 +1312,8 @@ export function getAst(html) {
       lbaBySlc[s].forEach((a) => {
         out.push(cardLine(kindOf(a), a, svcNameFor(a)));
       });
+      const gCell = gwtCells.find((c) => parseInt(c.attrs["data-slc"] || "0", 10) === s);
+      gwtCellLines(gCell).forEach((l) => out.push(l));
       out.push("");
     }
   });

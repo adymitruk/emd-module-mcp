@@ -214,7 +214,7 @@ const TOOLS = [
     name: "analyze_board",
     requiresCapability: "analyzer",
     description:
-      "Run Information Correctness analysis to find unsourced values or invalid joins (issue kinds: unsourced-com-value, unsourced-rmo-value, unsourced-evt-value, unsourced-scr-value, backward-join, non-canonical-join, multi-svc-rmo, missing-evt-after-com). See MCP resource emd://rules/event-modeling for full Event Modeling rules.",
+      "Run Information Correctness analysis to find unsourced values or invalid joins (issue kinds: dangling-join, backward-join, multi-svc-rmo, unsourced-rmo-value, unsourced-evt-value, unsourced-scr-rmo-value, unsourced-pro-com-value, unsourced-com-value). Each issue includes a `hint` field describing the fix; see MCP resource emd://rules/event-modeling for full Event Modeling rules.",
     inputSchema: {
       type: "object",
       properties: {
@@ -464,7 +464,8 @@ const TOOLS = [
   {
     name: "edit_add_card",
     requiresCapability: "edit",
-    description: "Add a SCR, PRO, COM, RMO, EVT, or ERR card to a slice on the connected live board.",
+    description:
+      "Add a SCR, PRO, COM, RMO, EVT, or ERR card to a slice on the connected live board. NOTE: SCR example fields live in `wire` (`dataProp`/`value`), NOT `props` (passing non-empty `props` on a SCR card is rejected). Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
@@ -491,7 +492,8 @@ const TOOLS = [
   {
     name: "edit_update_card",
     requiresCapability: "edit",
-    description: "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, update props/collections, or update screen wireframe.",
+    description:
+      "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, update props/collections, or update screen wireframe. NOTE: SCR cards store example data in `wire` (`dataProp`/`value`), NOT `props` (passing non-empty `props` on a SCR is rejected). Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
@@ -564,6 +566,32 @@ const TOOLS = [
         expectedCursor: { type: "number" },
       },
       required: ["slc", "text"],
+    },
+  },
+  {
+    name: "edit_add_gwt",
+    requiresCapability: "edit",
+    description:
+      "Attach a Given/When/Then test timeline to an existing slice on the connected live board without reloading. Provide either `gwt` (`[{ given?, when?, then? }]`) or explicit `cards` (`[{ kind: 'evt'|'com'|'rmo'|'err', title, props?, collections? }]`). Returns { slc, slcLabel, cardCount, cursor, appliedCursor }.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slc: { type: "number", description: "1-based flat slice index." },
+        gwt: {
+          type: "array",
+          description: "Each element becomes cards in one GWT timeline: { given?: string|obj|array, when?: string|obj|array, then?: string|obj|array }.",
+          items: { type: "object" },
+        },
+        cards: {
+          type: "array",
+          description: "Explicit GWT card sequence: [{ kind: 'evt'|'com'|'rmo'|'err', title, props?, collections? }].",
+          items: { type: "object" },
+        },
+        isEmd: { type: "boolean" },
+        rmoId: { type: "string" },
+        expectedCursor: { type: "number" },
+      },
+      required: ["slc"],
     },
   },
   // Event-sourcing history control & atomic Event Modeling macros (require modules/edit)
@@ -643,7 +671,11 @@ const TOOLS = [
         wire: { type: "object" },
         collections: { type: "array", items: { type: "object" } },
         maps: { type: "array", items: { type: "string" } },
-        gwt: { type: "array", description: "Optional Given/When/Then test cards.", items: { type: "object" } },
+        gwt: {
+          type: "array",
+          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          items: { type: "object" },
+        },
         expectedCursor: { type: "number" },
       },
       required: ["commandTitle"],
@@ -679,7 +711,11 @@ const TOOLS = [
         wire: { type: "object" },
         collections: { type: "array", items: { type: "object" } },
         maps: { type: "array", items: { type: "string" } },
-        gwt: { type: "array", items: { type: "object" } },
+        gwt: {
+          type: "array",
+          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          items: { type: "object" },
+        },
         expectedCursor: { type: "number" },
       },
       required: ["rmoTitle"],
@@ -707,6 +743,16 @@ const TOOLS = [
         targetServiceLane: { type: "string" },
         props: {
           type: "array",
+          description: "Properties for COM and EVT (also used on TODO RMO unless todoProps is provided).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        todoProps: {
+          type: "array",
+          description: "Optional distinct properties for the TODO RMO (use when proProps introduces new values for COM->EVT that aren't in the TODO queue).",
           items: {
             type: "object",
             properties: { name: { type: "string" }, value: { type: "string" } },
@@ -724,7 +770,11 @@ const TOOLS = [
         },
         collections: { type: "array", items: { type: "object" } },
         maps: { type: "array", items: { type: "string" } },
-        gwt: { type: "array", items: { type: "object" } },
+        gwt: {
+          type: "array",
+          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          items: { type: "object" },
+        },
         expectedCursor: { type: "number" },
       },
       required: ["processorTitle", "commandTitle"],

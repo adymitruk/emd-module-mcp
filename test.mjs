@@ -919,9 +919,30 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
     const icRes = await callTool("analyze_board", { waitForCursor: r4.json.appliedCursor });
     assert.equal(icRes.json.issueCount, 0, JSON.stringify(icRes.json.issues, null, 2));
 
-    const astRes = await client.request("tools/call", { name: "get_ast", arguments: {} });
+    // Attach GWT timeline to existing slice via edit_add_gwt (Q17) & verify RMO SCR label node in get_ast (Q9)
+    const r5Label = await callTool("edit_add_card", { slc: 1, kind: "err", title: "Invalid Title" });
+    assert.ok(r5Label.json.appliedCursor);
+    const badScrProps = await callTool("edit_add_card", {
+      slc: 2,
+      kind: "scr",
+      title: "Bad SCR",
+      props: [{ name: "title", value: "Buy milk" }],
+    });
+    assert.equal(badScrProps.isError, true, "Q8: SCR card with props must error cleanly");
+    assert.match(badScrProps.text, /wireframe/i);
+
+    const gwtRes = await callTool("edit_add_gwt", {
+      slc: 2,
+      gwt: [{ given: "Todo Added", when: "Load Open Todos", then: { title: "Open Todos Listed" } }],
+    });
+    assert.equal(gwtRes.json.slc, 2);
+    assert.equal(gwtRes.json.cardCount, 3);
+
+    const astRes = await client.request("tools/call", { name: "get_ast", arguments: { waitForCursor: gwtRes.json.appliedCursor } });
     assert.match(astRes.result.content[0].text, /SLC1\.1/);
     assert.match(astRes.result.content[0].text, /SLC4\.2/);
+    assert.match(astRes.result.content[0].text, /GWT timeline/);
+    assert.match(astRes.result.content[0].text, /SCR Todo List/);
 
     // 4. Negative strict validation checks
     const badWfl = await callTool("add_command_slice", { wflIndex: 99, commandTitle: "Bad" });
