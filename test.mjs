@@ -90,7 +90,13 @@ test("MCP stdio server initialize, tools/list, and offline board reports", async
       clientInfo: { name: "test", version: "1.0.0" },
     });
     assert.equal(init.result.serverInfo.name, "emd-mcp");
+    assert.match(init.result.instructions, /Event Sourcing ONLY/i);
+    assert.match(init.result.instructions, /3NF/);
+    assert.match(init.result.instructions, /Deletion Test/i);
     client.notify("notifications/initialized", {});
+
+    const skillRes = await client.request("resources/read", { uri: "emd://skill/event-modeling" });
+    assert.match(skillRes.result.contents[0].text, /transaction log/i);
 
     const listed = await client.request("tools/list", {});
     const toolNames = listed.result.tools.map((t) => t.name);
@@ -1040,6 +1046,7 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
     const saved = await callTool("save_board", { filePath: savedFile });
     assert.equal(saved.json.ok, true);
     assert.ok(saved.json.eventCount >= cAuth.json.appliedCursor);
+    assert.match(saved.json.viewerUrl, /^https:\/\/eventmodeling\.ai\/emd\/#events-gz=/);
     const offlineCheck = await callTool("analyze_board", { filePath: savedFile });
     assert.equal(offlineCheck.json.issueCount, 0, JSON.stringify(offlineCheck.json.issues));
   } finally {
@@ -1047,6 +1054,98 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
       registeredPlugin.uninstall();
     }
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Headless local event-sourced board flow records build log, catches 3NF EVT violation, forks history, and saves viewerUrl", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-mcp-headless-"));
+  const outHtml = path.join(tmpDir, "headless-todo.emd.html");
+  const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "1" });
+  const callTool = async (name, args) => {
+    const res = await client.request("tools/call", { name, arguments: args });
+    const text = res.result && res.result.content && res.result.content[0] ? res.result.content[0].text : "";
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch (_) {}
+    return { isError: !!res.result?.isError, text, json };
+  };
+
+  try {
+    await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "headless", version: "1.0.0" } });
+    client.notify("notifications/initialized", {});
+
+    // compile_emd ALWAYS embeds #emd-events even without explicit flag
+    const compiled = await callTool("compile_emd", {
+      emdMarkdown: "# EMD: Quick\n\n**WFLs:**\n- WFL1 Go: SLC1.1–SLC1.1\n",
+    });
+    assert.match(compiled.text, /id="emd-events"/);
+
+    const created = await callTool("create_board", {
+      filePath: outHtml,
+      title: "Headless Todos",
+      users: ["Owner"],
+      services: ["Todos"],
+      workflows: ["Add", "Finish"],
+    });
+    assert.equal(created.json.ok, true);
+    assert.ok(created.json.boardId.startsWith("local-"));
+    assert.match(created.json.viewerUrl, /#events-gz=/);
+
+    const c1 = await callTool("add_command_slice", {
+      boardId: created.json.boardId,
+      wflIndex: 0,
+      commandTitle: "Add Todo",
+      eventTitle: "Todo Added",
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Milk" },
+      ],
+      screenFields: [{ name: "title", value: "Milk" }],
+    });
+    assert.equal(c1.json.slc, 1);
+
+    // Intentionally repeat 'title' onto Todo Completed (violates 3NF)
+    const c2Bad = await callTool("add_command_slice", {
+      boardId: created.json.boardId,
+      wflIndex: 1,
+      commandTitle: "Complete Todo",
+      eventTitle: "Todo Completed",
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Milk" },
+      ],
+      screenFields: [{ name: "title", value: "Milk" }],
+    });
+    const badCheck = await callTool("analyze_board", { boardId: created.json.boardId });
+    assert.ok(badCheck.json.issues.some((i) => i.kind === "redundant-evt-property"), "must flag redundant title on EVT");
+
+    // Strip redundant prop on EVT so only decision (todoId) remains
+    await callTool("edit_update_card", {
+      boardId: created.json.boardId,
+      cardId: c2Bad.json.evtId,
+      props: [{ name: "todoId", value: "T-1" }],
+    });
+    const cleanCheck = await callTool("analyze_board", { boardId: created.json.boardId });
+    assert.equal(cleanCheck.json.issueCount, 0, JSON.stringify(cleanCheck.json.issues));
+
+    // Scrub history & fork cleanly
+    const evsRes = await callTool("list_events", { boardId: created.json.boardId });
+    assert.ok(evsRes.json.total >= 12);
+    await callTool("seek_history", { boardId: created.json.boardId, cursor: created.json.cursor });
+    const forked = await callTool("fork_branch", { boardId: created.json.boardId, name: "experiment" });
+    assert.equal(forked.json.name, "experiment");
+    await callTool("switch_branch", { boardId: created.json.boardId, headId: "main" });
+
+    const saved = await callTool("save_board", { boardId: created.json.boardId, filePath: outHtml });
+    assert.equal(saved.json.ok, true);
+    assert.ok(saved.json.eventCount >= 12);
+    assert.match(saved.json.viewerUrl, /^https:\/\/eventmodeling\.ai\/emd\/#events-gz=/);
+    const savedHtml = fs.readFileSync(outHtml, "utf8");
+    assert.match(savedHtml, /id="emd-events"/);
+  } finally {
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

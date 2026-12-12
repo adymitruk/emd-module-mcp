@@ -21,6 +21,7 @@ import {
   getPropertyFlow,
 } from "./board-parser.mjs";
 import { createWsBridge } from "./ws-bridge.mjs";
+import { createLocalBoardRegistry, viewerUrlForPayload } from "./local-board.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -34,6 +35,27 @@ const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath)
 const hasEditOnDisk = fs.existsSync(path.join(repoRoot, "modules", "edit", "module.json"));
 
 const PROTOCOL_VERSION = "2024-11-05";
+
+const EMD_MCP_SKILL = `# Event Modeling & Event Sourcing Skill (emd-mcp)
+
+CRITICAL — READ BEFORE AUTHORING:
+1. **Event Sourcing ONLY (Database Transaction Log, NEVER Pub/Sub):**
+   - We ONLY build Event Sourced systems. The append-only \`EVT\` stream IS the database.
+   - **EVTs only capture decisions / minimal new facts** (like entries in a database transaction log). They NEVER "publish information" as generic Event-Driven / pub-sub DTO messages between services.
+2. **Mandatory Event Vetting Gate (Deletion Test) for EVERY EVT & Property:**
+   - **Property Deletion Test:** Before placing or keeping any property on an \`EVT\`, ask: *Can this property be derived from previous EVTs in this SVC — either by explicit prior occurrence (same entity or a referenced foreign entity) or by calculation/aggregation (\`total\`, \`subtotal\`, \`count\`, \`voteCount\`, \`balance\`, or implied flags like \`status\`, \`completed\`, \`paid\`, \`active\`, \`alive\`)?*
+     If removing it makes NO difference to reconstructing full state, **strip the property** (pass minimal \`evtProps\` separately from \`comProps\`). Hold ONLY the join ID (\`todoId\`, \`orderId\`, \`customerId\`, \`poNumber\`); \`RMO\`s join and compute via \`MAP\` on read. Never repeat already-recorded parent facts (such as \`amount\`) on a retry \`EVT\` sharing the same parent ID (\`orderId\`) — join the earlier submission \`EVT\` in the TODO/result \`RMO\`.
+   - **Event Deletion Test:** Ask: *If we remove this entire EVT, can complete state still be reconstructed from prior EVTs?* If an event captures no new human decision, no new external system outcome / non-deterministic RNG, and crosses no \`SVC\` boundary via a \`PRO\`, **remove the EVT completely**. Never emit deterministic derived/computed outcome events such as \`Game Ended\` (when collision/score/game-over is already deterministically computable from \`Game Started\` + \`Food Spawned\` + \`Direction Changed\` + elapsed time), \`Timer Expired\`, or \`Threshold Reached\` — project \`alive = false\` / \`Game Over\` directly in an \`RMO\` via \`MAP\` (only emit voluntary human actions like \`Game Quit\`).
+3. **3NF + Canonical Architecture:**
+   - \`COM -> EVT\`: 1-to-1 within one slice (paired \`ERR\` only on domain validation rejection). Never leak secrets (like \`password\`) or COM inputs into \`EVT\`.
+   - \`RMO\`: Denormalized read projection from EVTs in ONE \`SVC\` lane only (\`from.slc < to.slc\`). Keep a \`lookups\` collection when joining foreign IDs. Never project across SVCs directly.
+   - \`PRO\`: Locked 2-slice automation unit (\`RMO ... TODO\` in \`SLC N\` -> split gear -> \`COM -> EVT\` in \`SLC N+1\`). The ONLY way information crosses SVCs (or brings in external side-effect outcomes like \`confirmationNumber\` via \`proProps\`). External errors (card declined) are regular \`EVT\`s, NEVER \`ERR\`s.
+   - \`SCR\`: Human-visible UX captions/values only (no internal IDs like \`topicId\` unless user-facing like \`poNumber\`). Put SCR data inside \`screenFields\`/\`wire\`, never \`card.props\`.
+4. **Mandatory Event-Sourced Construction Log & History Scrubber:**
+   - ALWAYS build models incrementally through MCP (\`create_board\` -> \`edit_add_workflow\` -> \`add_command_slice\` / \`add_read_model_slice\` / \`add_processor_unit\` -> \`analyze_board\` = 0 issues -> \`save_board\`).
+   - Do NOT collapse a model into an opaque 1-shot snapshot: every mutation appends construction events so users can scrub step-by-step history in \`#emd-events\` HTML or the returned \`viewerUrl\` (\`https://eventmodeling.ai/emd/#events-gz=...\`).`;
+
+const localBoards = createLocalBoardRegistry({ builder, renderEventsBoardHtml, analyzerCore });
 
 const TOOLS = [
   // Multi-board & Event Sourcing discovery (always available)
@@ -214,7 +236,7 @@ const TOOLS = [
     name: "analyze_board",
     requiresCapability: "analyzer",
     description:
-      "Run Information Correctness analysis to find unsourced values or invalid joins (issue kinds: dangling-join, backward-join, multi-svc-rmo, unsourced-rmo-value, unsourced-evt-value, unsourced-scr-rmo-value, unsourced-pro-com-value, unsourced-com-value). Each issue includes a `hint` field describing the fix; see MCP resource emd://rules/event-modeling for full Event Modeling rules.",
+      "Run Information Correctness + Event Sourcing 3NF vetting on the board. Checks both provenance (dangling-join, backward-join, multi-svc-rmo, unsourced-rmo-value, unsourced-evt-value, unsourced-scr-rmo-value, unsourced-pro-com-value, unsourced-com-value) AND strict minimal-decision EVTs (redundant-evt-property, derivable-evt-property, redundant-derived-evt). Always iterate until issueCount === 0.",
     inputSchema: {
       type: "object",
       properties: {
@@ -320,7 +342,7 @@ const TOOLS = [
   {
     name: "create_board",
     description:
-      "Create a fresh pure-events .emd.html board on disk seeded with an initial #emd-events JSON log (BoardTitleSet plus optional users, services, workflows). When opened with edit enabled, atomic macros (add_command_slice, add_read_model_slice, add_processor_unit) and history branches work immediately.",
+      "Create and open a fresh event-sourced .emd.html board (and active local event-sourced session) seeded with BoardTitleSet plus optional users, services, workflows. Records all subsequent add_*/edit_* mutations as a scrubbable construction event log. Returns { ok, boardId, filePath, cursor, appliedCursor, viewerUrl }.",
     inputSchema: {
       type: "object",
       properties: {
@@ -335,24 +357,36 @@ const TOOLS = [
     },
   },
   {
-    name: "save_board",
+    name: "open_board",
     description:
-      "Save the connected live board back to a standalone pure-events .emd.html file (renders HTML plus embeds the current <script id='emd-events'> JSON stream).",
+      "Open an existing .emd.html or EMD.md file into an active headless event-sourced MCP session so it can be inspected, modified incrementally, scrubbed/forked, and saved back with history.",
     inputSchema: {
       type: "object",
       properties: {
-        filePath: { type: "string", description: "Destination .emd.html file path." },
-        boardId: { type: "string" },
+        filePath: { type: "string", description: "Existing .emd.html or EMD.md file path." },
         diagramBase: { type: "string" },
-        waitForCursor: { type: "number" },
       },
       required: ["filePath"],
     },
   },
   {
+    name: "save_board",
+    description:
+      "Save the active event-sourced board back to a standalone .emd.html file embedding the full append-only <script id='emd-events'> construction log, and return a shareable history-scrubber viewerUrl (https://eventmodeling.ai/emd/#events-gz=...).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Destination .emd.html file path (defaults to the path from create_board/open_board)." },
+        boardId: { type: "string" },
+        diagramBase: { type: "string" },
+        waitForCursor: { type: "number" },
+      },
+    },
+  },
+  {
     name: "compile_emd",
     description:
-      "Compile an EMD.md markdown string or file into a standalone .emd.html board. NOTE: By default (embedEvents=false) this produces a snapshot board where pure-events macros (add_command_slice, etc.) are unavailable; pass embedEvents: true to embed the #emd-events stream for full pure-events macro editing and history.",
+      "Compile an EMD.md markdown string or file into an event-sourced .emd.html board (ALWAYS embeds the #emd-events JSON log so history scrubbing works) and return viewerUrl.",
     inputSchema: {
       type: "object",
       properties: {
@@ -362,7 +396,7 @@ const TOOLS = [
         diagramBase: { type: "string" },
         embedEvents: {
           type: "boolean",
-          description: "Default false (snapshot). Set true to embed #emd-events JSON log so atomic macros work on the compiled board.",
+          description: "Always true (event-sourced #emd-events log is mandatory).",
         },
       },
     },
@@ -641,10 +675,11 @@ const TOOLS = [
     name: "add_command_slice",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert one complete COM slice (SCR + COM + EVT) in a single event transaction. Requires a pure-events board (created with create_board or compile_emd({embedEvents:true})). Invariants: (1) If wflIndex is provided, it MUST be within 0..wfls.length-1 (out-of-range throws; call edit_add_workflow first). (2) Omit `at` to append cleanly to the selected workflow without collision; `at` inserts at 1-based slice index (and throws when `strict: true` and `at <= sliceCount` unless `insert: true`). (3) Never leak transient inputs or credentials (e.g. `password`) into persisted EVTs: pass `comProps` for COM-only fields and `evtProps` for EVT fields (either defaults to `props` when omitted). (4) Within-slice SCR->COM->EVT connections are implicit and NOT stored in data-joins. Works directly without toggling visual Edit UI on. Returns { slc, slcLabel, scrId, comId, evtId, cursor, appliedCursor, sliceCount, workflowCount }.",
+      "Atomically append/insert one complete COM slice (SCR + COM + EVT) in a single event transaction. Event Sourcing 3NF rule: EVTs ONLY capture decisions / new facts (never pub/sub copies or derivable values). Use `evtProps` separately from `comProps` to strip any property already recorded on an earlier EVT in the same SVC (except join IDs), any calculated field (`total`, `count`, `balance`), any implied flag (`status`, `completed`, `paid`), and any secrets (`password`). If an EVT would hold zero new decisions, do not add the slice. Omit `at` to append cleanly to `wflIndex`. Within-slice SCR->COM->EVT connections are implicit. Returns { slc, slcLabel, scrId, comId, evtId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string", description: "Optional target boardId." },
         wflIndex: { type: "number", description: "0-based workflow index; must exist." },
         workflowGoal: { type: "string", description: "Used only if the board currently has 0 workflows." },
         at: { type: "number", description: "Optional 1-based flat slice index." },
@@ -705,10 +740,11 @@ const TOOLS = [
     name: "add_read_model_slice",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert an RMO read-model slice (with optional upstream cross-slice EVT->RMO joins and optional UBA SCR). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the selected workflow (`w.end + 1`). (2) `sourceEventIds` must be earlier EVT cards (`from.slc < insertAt`) from ONE SVC lane only (use add_processor_unit to bridge across services). (3) Every property on RMO (or `screenFields` bound to RMO) must trace back via `sourceEventIds` or a MAP note for Information Correctness. (4) Within-slice RMO->SCR is implicit and NOT stored in data-joins. Works directly without toggling visual Edit UI on. Returns { slc, slcLabel, rmoId, scrId, cursor, appliedCursor, sliceCount, workflowCount }.",
+      "Atomically append/insert an RMO read-model slice (with upstream cross-slice EVT->RMO joins and optional UBA SCR). RMOs are denormalized read views joined from EVTs in ONE SVC lane (`from.slc < insertAt`); use `maps` to calculate derived totals/counts (`total`, `voteCount`, `score`, `status`) on read instead of storing them on EVTs. Keep lookup collections when joining foreign IDs. Returns { slc, slcLabel, rmoId, scrId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string", description: "Optional target boardId." },
         wflIndex: { type: "number" },
         workflowGoal: { type: "string" },
         at: { type: "number" },
@@ -745,10 +781,11 @@ const TOOLS = [
     name: "add_processor_unit",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the workflow's last slice. (2) `sourceEventIds` must reference earlier EVT cards from ONE source SVC lane; the target COM->EVT writes to `targetServiceLane`. (3) Only cross-slice `sourceEventIds->rmoId` joins are stored; within-unit PRO/COM/EVT links are implicit. (4) Use `proProps` when the external PRO introduces new data (renders white data-introducing PRO card with top-right gear), and optional `comProps` / `evtProps` / `todoProps` to keep COM, EVT, and TODO RMO fields distinct. Works directly without toggling visual Edit UI on. Returns appliedCursor.",
+      "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT). Use ONLY when crossing to a different `targetServiceLane` OR introducing non-derivable external outcomes via `proProps` (white data-introducing PRO card with split gear centered below). Never add a same-service PRO just to derive/re-emit facts already in the same SVC. Pass minimal 3NF `evtProps` separately from `todoProps`/`comProps`. Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
+        boardId: { type: "string", description: "Optional target boardId." },
         wflIndex: { type: "number" },
         workflowGoal: { type: "string" },
         at: { type: "number" },
@@ -863,6 +900,13 @@ function eventsFromBoardFile(filePath, content) {
 
 const RESOURCES = [
   {
+    uri: "emd://skill/event-modeling",
+    name: "Event Modeling & Event Sourcing Skill",
+    description:
+      "Concise Event Sourcing 3NF skill: EVTs only record minimal decisions (never pub/sub), deletion vetting test, and event-sourced MCP build workflow.",
+    mimeType: "text/markdown",
+  },
+  {
     uri: "emd://rules/event-modeling",
     name: "Event Modeling Rules",
     description: "Canonical Event Modeling rules (COM->EVT, 2-slice PRO gear units, 3NF, RMO single-SVC, Information Correctness).",
@@ -913,6 +957,9 @@ const PROMPTS = [
 ];
 
 async function readResource(uri, bridge) {
+  if (uri === "emd://skill/event-modeling") {
+    return { contents: [{ uri, mimeType: "text/markdown", text: EMD_MCP_SKILL }] };
+  }
   if (uri === "emd://rules/event-modeling") {
     const instrPath = path.join(repoRoot, "event-modeling-instructions.md");
     const txt = fs.existsSync(instrPath)
@@ -1013,25 +1060,34 @@ async function waitForBoardCursor(bridge, boardId, targetCursor, timeoutMs = 200
 async function handleToolCall(name, args, bridge) {
   const p = args && typeof args === "object" ? args : {};
   const boardId = typeof p.boardId === "string" && p.boardId.trim() ? p.boardId.trim() : null;
-  const hasFile = typeof p.filePath === "string" && p.filePath.trim().length > 0 && name !== "save_board";
+  const hasFile =
+    typeof p.filePath === "string" && p.filePath.trim().length > 0 && name !== "save_board" && name !== "open_board";
+  const wsClients = bridge && typeof bridge.listClients === "function" ? bridge.listClients() : [];
+  const targetLocal =
+    localBoards.hasSession(boardId) || (!boardId && wsClients.length === 0 && Boolean(localBoards.getSession(null)));
   const caps =
-    bridge && typeof bridge.activeCapabilities === "function" ? bridge.activeCapabilities(boardId) : null;
+    !targetLocal && bridge && typeof bridge.activeCapabilities === "function"
+      ? bridge.activeCapabilities(boardId)
+      : null;
   const toolDef = TOOLS.find((t) => t.name === name);
-  if (!hasFile && caps && toolDef && toolDef.requiresCapability && caps[toolDef.requiresCapability] !== true) {
+  if (!hasFile && !targetLocal && caps && toolDef && toolDef.requiresCapability && caps[toolDef.requiresCapability] !== true) {
     throw new Error(
       `Tool '${name}' requires the '${toolDef.requiresCapability}' module to be enabled on the connected board.`
     );
   }
 
   if (name === "list_boards") {
-    const list = bridge && typeof bridge.listClients === "function" ? bridge.listClients() : [];
-    return textResult(list);
+    return textResult([...wsClients, ...localBoards.listSessions()]);
   }
   if (name === "select_board") {
+    const targetId = String(p.boardId || "").trim();
+    if (localBoards.hasSession(targetId)) {
+      return textResult(localBoards.selectSession(targetId));
+    }
     if (!bridge || typeof bridge.selectClient !== "function") {
       throw new Error("Bridge client selection is unavailable in offline mode.");
     }
-    return textResult(bridge.selectClient(String(p.boardId || "").trim()));
+    return textResult(bridge.selectClient(targetId));
   }
 
   if (name === "create_board") {
@@ -1039,6 +1095,7 @@ async function handleToolCall(name, args, bridge) {
     if (!outPath) throw new Error("filePath is required.");
     const absOut = path.resolve(outPath);
     const title = String(p.title || "Untitled EMD").trim() || "Untitled EMD";
+    const diagramBase = p.diagramBase || "../../diagram/";
     const events = [{ type: "BoardTitleSet", title }];
     for (const u of Array.isArray(p.users) ? p.users : []) {
       const n = String(u || "").trim();
@@ -1052,23 +1109,69 @@ async function handleToolCall(name, args, bridge) {
       const n = String(g || "").trim();
       if (n) events.push({ type: "WorkflowAdded", goal: n });
     }
-    const html = renderEventsBoardHtml(events, {
-      diagramBase: p.diagramBase || "../../diagram/",
-      embedEvents: true,
-    });
+    const session = localBoards.createSession({ events, filePath: absOut, diagramBase });
+    const html = localBoards.renderHtml(session);
     fs.mkdirSync(path.dirname(absOut), { recursive: true });
     fs.writeFileSync(absOut, html, "utf8");
     return textResult({
       ok: true,
+      boardId: session.boardId,
       filePath: absOut,
       title,
       cursor: events.length,
+      appliedCursor: events.length,
       pureEvents: true,
+      viewerUrl: viewerUrlForPayload(events),
       bytes: Buffer.byteLength(html, "utf8"),
     });
   }
 
+  if (name === "open_board") {
+    const inPath = String(p.filePath || "").trim();
+    if (!inPath) throw new Error("filePath is required.");
+    const absIn = path.resolve(inPath);
+    const content = readBoardFile(absIn);
+    const events = eventsFromBoardFile(absIn, content);
+    const session = localBoards.createSession({
+      events,
+      filePath: absIn.toLowerCase().endsWith(".md") ? absIn.replace(/\.md$/i, ".emd.html") : absIn,
+      diagramBase: p.diagramBase || "../../diagram/",
+    });
+    return textResult({
+      ok: true,
+      boardId: session.boardId,
+      filePath: session.filePath,
+      title: session.title,
+      cursor: events.length,
+      appliedCursor: events.length,
+      pureEvents: true,
+      viewerUrl: viewerUrlForPayload(events),
+    });
+  }
+
   if (name === "save_board") {
+    if (targetLocal) {
+      const session = localBoards.getSession(boardId);
+      const outPath = String(p.filePath || session.filePath || "").trim();
+      if (!outPath) throw new Error("filePath is required.");
+      const absOut = path.resolve(outPath);
+      session.filePath = absOut;
+      if (p.diagramBase) session.diagramBase = p.diagramBase;
+      const exported = localBoards.dispatch(session.boardId, "export_events", {});
+      const html = localBoards.renderHtml(session);
+      fs.mkdirSync(path.dirname(absOut), { recursive: true });
+      fs.writeFileSync(absOut, html, "utf8");
+      return textResult({
+        ok: true,
+        boardId: session.boardId,
+        filePath: absOut,
+        headId: exported.headId,
+        cursor: exported.cursor,
+        eventCount: exported.events.length,
+        viewerUrl: exported.viewerUrl,
+        bytes: Buffer.byteLength(html, "utf8"),
+      });
+    }
     const outPath = String(p.filePath || "").trim();
     if (!outPath) throw new Error("filePath is required.");
     if (p.waitForCursor != null) {
@@ -1089,6 +1192,7 @@ async function handleToolCall(name, args, bridge) {
       headId: exported ? exported.headId : "main",
       cursor: exported ? exported.cursor : events.length,
       eventCount: events.length,
+      viewerUrl: viewerUrlForPayload(events),
       bytes: Buffer.byteLength(html, "utf8"),
     });
   }
@@ -1099,10 +1203,12 @@ async function handleToolCall(name, args, bridge) {
       md = fs.readFileSync(path.resolve(p.emdPath), "utf8");
     }
     if (!md) throw new Error("Provide emdMarkdown or emdPath.");
-    const html = compileHtml(md, {
+    const events = emdToEvents(md);
+    const html = renderEventsBoardHtml(events, {
       diagramBase: p.diagramBase || "../../diagram/",
-      embedEvents: !!p.embedEvents,
+      embedEvents: true,
     });
+    const viewerUrl = viewerUrlForPayload(events);
     if (p.outputPath) {
       const absOut = path.resolve(p.outputPath);
       fs.mkdirSync(path.dirname(absOut), { recursive: true });
@@ -1110,7 +1216,9 @@ async function handleToolCall(name, args, bridge) {
       return textResult({
         ok: true,
         outputPath: absOut,
-        embedEvents: !!p.embedEvents,
+        embedEvents: true,
+        eventCount: events.length,
+        viewerUrl,
         bytes: Buffer.byteLength(html, "utf8"),
       });
     }
@@ -1132,7 +1240,13 @@ async function handleToolCall(name, args, bridge) {
     if (name === "list_events" || name === "export_events") {
       const events = eventsFromBoardFile(p.filePath, content);
       if (name === "export_events") {
-        return textResult({ headId: "main", cursor: events.length, total: events.length, events });
+        return textResult({
+          headId: "main",
+          cursor: events.length,
+          total: events.length,
+          events,
+          viewerUrl: viewerUrlForPayload(events),
+        });
       }
       const off = Math.max(0, Number(p.offset) || 0);
       const lim = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : events.length;
@@ -1146,6 +1260,10 @@ async function handleToolCall(name, args, bridge) {
       return textResult(report);
     }
     throw new Error(`Tool ${name} requires a live connected board (filePath not supported).`);
+  }
+
+  if (targetLocal) {
+    return textResult(localBoards.dispatch(boardId, name, p));
   }
 
   // Optional read barrier for concurrent/async live boards
@@ -1252,7 +1370,8 @@ async function main() {
           result: {
             protocolVersion: clientProto || PROTOCOL_VERSION,
             capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
-            serverInfo: { name: "emd-mcp", version: "1.1.0" },
+            serverInfo: { name: "emd-mcp", version: "1.2.0" },
+            instructions: EMD_MCP_SKILL,
           },
         };
       }

@@ -83,19 +83,23 @@ Each running EMD project launches its own MCP process rather than a single globa
 
 ## Authoring Workflow & Event Modeling Invariants
 
-1. **Create or compile an event-sourced board**:
-   - Call `create_board` (`{ filePath, title, users, services, workflows }`) to seed a pure-events `.emd.html` file containing `#emd-events`, OR call `compile_emd` with `embedEvents: true` (without `embedEvents: true`, compiled boards are snapshot-only and cannot run atomic slice macros).
-2. **Connect & build workflows / slices cleanly**:
+1. **Event Sourcing Only (Decision Log, Never Pub/Sub):**
+   - Models built via MCP represent **strictly Event Sourced** systems. `EVT`s are entries in an append-only database transaction log capturing **new decisions / external facts ONLY** — never pub/sub notifications ("publishing information") or fat DTOs.
+   - **Mandatory Event Vetting Gate (Deletion Test):** Before keeping any `EVT`, verify: (a) removing any property already recorded on an earlier `EVT` in that `SVC` (same entity or foreign entity ID), any implied status (`status`, `paid`, `completed`), or any calculated aggregate (`total`, `count`, `balance`) does not lose state (if removable, drop it via `evtProps` and compute/join in `RMO`); and (b) removing the whole `EVT` *would* make a difference (if everything in it is derivable from prior events, delete the `EVT`).
+2. **Mandatory Event-Sourced Construction Log & History Scrubber:**
+   - Every board created or edited with MCP (`create_board`, `open_board`, `add_*`, `edit_*`, `compile_emd`, `save_board`) records an **event-sourced build log** (`#emd-events` in `.emd.html` plus `viewerUrl` `#events-gz=` links) so you can always scrub history to inspect step-by-step how the EMD was constructed.
+   - Call `create_board` (`{ filePath, title, users, services, workflows }`) to start an event-sourced board session (with optional `open_board` to load an existing file), and persist with `save_board`.
+3. **Connect & build workflows / slices cleanly:**
    - Declare workflows upfront with `edit_add_workflow` (returns `wflIndex` and `appliedCursor`) or per workflow as you go; omitting `at` on `add_command_slice`, `add_read_model_slice`, and `add_processor_unit` automatically appends after the workflow's last slice without overlapping spans.
    - Out-of-range `wflIndex` throws loudly; passing `strict: true` rejects an already-occupied `at` unless `insert: true` is specified.
-   - All authoring mutations return `appliedCursor`; pass `waitForCursor` to subsequent read calls when synchronizing across async clients.
-   - Macros accept rich UI/test details directly: `screenFields`, `screenAreas`, `wire`, `collections`, `maps`, `gwt`, and `proProps` (white-card data-introducing PRO).
-3. **Canonical joins (`EVT -> RMO`, `RMO -> SCR`, `ERR -> SCR` only)**:
+   - All authoring mutations return `appliedCursor`; pass `waitForCursor` to subsequent read calls when synchronizing across async live browser clients.
+   - Pass separate `comProps` and minimal 3NF `evtProps` so COM inputs/calculations never pollute `EVT`s. Macros also accept `screenFields`, `screenAreas`, `wire`, `collections`, `maps`, `gwt`, and `proProps` (white-card data-introducing PRO with split gear below).
+4. **Canonical joins (`EVT -> RMO`, `RMO -> SCR`, `ERR -> SCR` only):**
    - Joins must flow strictly left -> right (`from.slc < to.slc`). Within-slice connectors (`SCR->COM`, `COM->EVT`, `RMO->SCR`, `RMO->PRO`, `PRO->COM`) are implicit and rejected by `edit_add_join` / `edit_set_joins`.
-   - RMOs may project EVTs from only **one** `SVC` lane; use `add_processor_unit` to cross services.
-4. **Verify & Persist**:
-   - Call `analyze_board` (`emd://rules/event-modeling`) to audit Information Correctness (`unsourced-*-value`, `backward-join`, `multi-svc-rmo`, `non-canonical-join`, `missing-evt-after-com`).
-   - Call `save_board` (or `export_events`) to write the live event stream and rendered board back to `.emd.html`.
+   - RMOs may project EVTs from only **one** `SVC` lane; use `add_processor_unit` to cross services. Never add a same-service `PRO` that emits no new decision.
+5. **Verify & Persist:**
+   - Call `analyze_board` (`emd://skill/event-modeling`, `emd://rules/event-modeling`) to audit **both** Information Correctness (`unsourced-*-value`, `backward-join`, `multi-svc-rmo`, `dangling-join`) **and** Event Sourcing 3NF vetting (`redundant-evt-property`, `derivable-evt-property`, `redundant-derived-evt`) until `issueCount === 0`.
+   - Call `save_board` (or `export_events`) to write the event stream and rendered board back to `.emd.html` with its shareable `#events-gz=` history-scrubber `viewerUrl`.
 
 ## Optional Module Capabilities
 
