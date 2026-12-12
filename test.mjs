@@ -744,7 +744,8 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
         },
       },
       emdModules: {
-        isEnabled: (id) => id === "edit" || id === "analyzer",
+        // Intentionally leave visual "edit" UI module disabled — MCP must work cleanly without edit clutter.
+        isEnabled: (id) => id === "analyzer",
         register: (p) => {
           registeredPlugin = p;
         },
@@ -785,6 +786,27 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
       const w = await callTool("edit_add_workflow", { goal: goals[i] });
       assert.equal(w.json.wflIndex, i);
     }
+    // Q20: Seeded/empty workflows are visible immediately before slice 1 exists
+    const seededWfls = await callTool("list_workflows", {});
+    assert.equal(seededWfls.json.length, 4);
+    assert.deepEqual(seededWfls.json.map((w) => w.goal), goals);
+
+    // Offline seeded create_board Q20 check
+    const seededBoardFile = path.join(tmpDir, "seeded.emd.html");
+    await callTool("create_board", {
+      filePath: seededBoardFile,
+      title: "Seeded Check",
+      users: ["Admin"],
+      services: ["Auth"],
+      workflows: ["Onboard"],
+    });
+    const offSeedWfl = await callTool("list_workflows", { filePath: seededBoardFile });
+    const offSeedUsr = await callTool("list_users", { filePath: seededBoardFile });
+    const offSeedSvc = await callTool("list_services", { filePath: seededBoardFile });
+    assert.equal(offSeedWfl.json.length, 1);
+    assert.equal(offSeedWfl.json[0].goal, "Onboard");
+    assert.equal(offSeedUsr.json.length, 1);
+    assert.equal(offSeedSvc.json.length, 1);
 
     // WFL 0: Add a todo
     const c1 = await callTool("add_command_slice", {
@@ -977,10 +999,47 @@ test("E2E Todo App workflow via create_board, live module.js macros, strict vali
     assert.equal(badMultiSvc.isError, true);
     assert.match(badMultiSvc.text, /one SVC/i);
 
+    // Q19: Multiple scenario objects in gwt[] produce separate timelines
+    const multiGwt = await callTool("edit_add_gwt", {
+      slc: 1,
+      gwt: [
+        { given: "User Ready", when: "Add Todo", then: "Todo Added" },
+        { given: "User Ready", when: "Add Blank Todo", then: { kind: "err", title: "Title Required" } },
+        { given: "Limit Reached", when: "Add Todo", then: { kind: "err", title: "Too Many Todos" } },
+      ],
+    });
+    assert.equal(multiGwt.json.timelineCount, 3);
+    assert.equal(multiGwt.json.cardCount, 9);
+    assert.ok(multiGwt.json.appliedCursor);
+
+    // Q25: comProps vs evtProps keeps transient/secret inputs off persisted EVTs
+    const cAuth = await callTool("add_command_slice", {
+      wflIndex: 0,
+      userLane: "owner",
+      serviceLane: "billing",
+      commandTitle: "Authenticate Billing",
+      eventTitle: "Billing Authenticated",
+      comProps: [
+        { name: "accountId", value: "AC-1" },
+        { name: "password", value: "super-secret" },
+      ],
+      evtProps: [{ name: "accountId", value: "AC-1" }],
+      screenFields: [
+        { name: "accountId", value: "AC-1" },
+        { name: "password", value: "super-secret" },
+      ],
+    });
+    assert.ok(cAuth.json.appliedCursor);
+    const cardsAuth = await callTool("list_cards", { slc: cAuth.json.slc, waitForCursor: cAuth.json.appliedCursor });
+    const comAuth = cardsAuth.json.find((c) => c.id === cAuth.json.comId);
+    const evtAuth = cardsAuth.json.find((c) => c.id === cAuth.json.evtId);
+    assert.ok(comAuth.props.some((pr) => pr.name === "password"), "COM should retain password");
+    assert.ok(!evtAuth.props.some((pr) => pr.name === "password"), "EVT must never leak password");
+
     // 5. Save persisted pure-events board and verify offline inspect
     const saved = await callTool("save_board", { filePath: savedFile });
     assert.equal(saved.json.ok, true);
-    assert.ok(saved.json.eventCount >= r4.json.appliedCursor);
+    assert.ok(saved.json.eventCount >= cAuth.json.appliedCursor);
     const offlineCheck = await callTool("analyze_board", { filePath: savedFile });
     assert.equal(offlineCheck.json.issueCount, 0, JSON.stringify(offlineCheck.json.issues));
   } finally {

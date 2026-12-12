@@ -308,7 +308,8 @@ export function analyzeHtml(html) {
   const styleRaw = root.attrs.style || "";
   const isZero = /--slices\s*:\s*0\b/.test(styleRaw);
   const evScript = findFirst(tree, (n) => n.tag === "script" && n.attrs.id === "emd-events");
-  if (isZero && evScript) {
+  let seededState = null;
+  if (evScript) {
     const rawJson = textOf(evScript).trim();
     if (rawJson) {
       try {
@@ -316,10 +317,13 @@ export function analyzeHtml(html) {
         const events = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.events) ? parsed.events : null;
         if (events && events.length) {
           const b = getBuilder();
-          const projectedHtml = b.renderStateToBoardHtml(b.projectEvents(events));
-          const pTree = parseHtmlTree(projectedHtml);
-          const pRoot = findFirst(pTree, (n) => n.tag === "main" && hasClass(n, "emd"));
-          if (pRoot) root = pRoot;
+          seededState = b.projectEvents(events);
+          if (isZero) {
+            const projectedHtml = b.renderStateToBoardHtml(seededState);
+            const pTree = parseHtmlTree(projectedHtml);
+            const pRoot = findFirst(pTree, (n) => n.tag === "main" && hasClass(n, "emd"));
+            if (pRoot) root = pRoot;
+          }
         }
       } catch (_) {}
     }
@@ -381,6 +385,34 @@ export function analyzeHtml(html) {
         endLabel: (i + 1) + "." + span,
       };
     });
+  if (seededState) {
+    if (!usrLanes.length && Array.isArray(seededState.usrs)) {
+      seededState.usrs.forEach((u) => {
+        usrs.push(u.name);
+        usrLanes.push({ name: u.name, lane: u.lane });
+      });
+    }
+    if (!svcLanes.length && Array.isArray(seededState.svcs)) {
+      seededState.svcs.forEach((s) => {
+        svcs.push(s.name);
+        svcLanes.push({ name: s.name, lane: s.lane });
+      });
+    }
+    if (Array.isArray(seededState.wfls) && seededState.wfls.length > wfls.length) {
+      for (let i = wfls.length; i < seededState.wfls.length; i += 1) {
+        const w = seededState.wfls[i];
+        wfls.push({
+          n: w.n || i + 1,
+          goal: w.goal,
+          start: w.start,
+          end: w.end,
+          span: w.end >= w.start && w.start >= 1 ? w.end - w.start + 1 : 0,
+          startLabel: "",
+          endLabel: "",
+        });
+      }
+    }
+  }
   const wflFor = (slc) => wfls.find((w) => slc >= w.start && slc <= w.end) || null;
   const slcLbl = (slc) => {
     const w = wflFor(slc);

@@ -7,7 +7,59 @@
   const host = window.emdModules;
   if (!host) return;
 
+  const mcpBase =
+    typeof document !== "undefined" && document.currentScript && document.currentScript.src
+      ? new URL("./", document.currentScript.src)
+      : null;
+
   let session = null;
+  let editLoadPromise = null;
+
+  function loadHeadlessEditScripts() {
+    if (window.emdEdit && window.emdEdit.session) {
+      return Promise.resolve(window.emdEdit);
+    }
+    if (window.emdEdit && typeof window.emdEdit.installHeadless === "function") {
+      const root = typeof document !== "undefined" ? document.querySelector("main.emd") : null;
+      if (root) window.emdEdit.installHeadless({ root });
+      return Promise.resolve(window.emdEdit);
+    }
+    if (!mcpBase || typeof document === "undefined" || !document.head) {
+      return Promise.reject(new Error("Edit module scripts cannot be loaded in this environment."));
+    }
+    if (editLoadPromise) return editLoadPromise;
+    const editBase = new URL("../edit/", mcpBase);
+    const files = ["board.js", "chrome.js", "joins.js", "history.js", "session.js"];
+    editLoadPromise = files
+      .reduce(
+        (chain, file) =>
+          chain.then(
+            () =>
+              new Promise((resolve, reject) => {
+                const script = document.createElement("script");
+                script.src = new URL(file, editBase).href;
+                script.onload = resolve;
+                script.onerror = () => reject(new Error("Failed to load edit script: " + file));
+                document.head.appendChild(script);
+              })
+          ),
+        Promise.resolve()
+      )
+      .then(() => {
+        const edit = window.emdEdit;
+        if (edit && !edit.session && typeof edit.installHeadless === "function") {
+          const root = document.querySelector("main.emd");
+          if (root) edit.installHeadless({ root });
+        }
+        sendCapabilities();
+        return edit;
+      })
+      .catch((err) => {
+        editLoadPromise = null;
+        throw err;
+      });
+    return editLoadPromise;
+  }
 
   function queryParams() {
     try {
@@ -159,11 +211,13 @@
   }
 
   function requireEdit(params) {
-    if (typeof host.isEnabled === "function" && !host.isEnabled("edit")) {
-      throw new Error("Edit module is disabled on this board.");
-    }
     const edit = window.emdEdit;
-    if (!edit || !edit.session) throw new Error("Edit module is not active.");
+    if (!edit) throw new Error("Edit runtime is not loaded yet.");
+    if (!edit.session && typeof edit.installHeadless === "function") {
+      const root = typeof document !== "undefined" ? document.querySelector("main.emd") : null;
+      if (root) edit.installHeadless({ root });
+    }
+    if (!edit.session) throw new Error("Edit session is not active.");
     edit.rebindRoot();
     if (
       params &&
@@ -180,8 +234,12 @@
 
   function currentCapabilities() {
     const enabled = typeof host.isEnabled === "function" ? (id) => host.isEnabled(id) : () => false;
+    const canEdit =
+      !!(window.emdEdit && window.emdEdit.session) ||
+      !!(window.emdEdit && typeof window.emdEdit.installHeadless === "function") ||
+      enabled("edit");
     return {
-      edit: enabled("edit") && !!(window.emdEdit && window.emdEdit.session),
+      edit: canEdit,
       analyzer: enabled("analyzer") && !!(window.emdAnalyzer && typeof window.emdAnalyzer.analyze === "function"),
       ai: enabled("ai"),
     };
@@ -406,10 +464,11 @@
     return { type: "col", children };
   }
 
-  function normalizeGwtCards(gwt) {
-    if (!Array.isArray(gwt)) return [];
-    const out = [];
-    const pushAsCard = (entry, fallbackKind) => {
+  function buildGwtTimelineEvents(gwtInput, insertAt, isEmd, rmoId) {
+    const arr = Array.isArray(gwtInput) ? gwtInput : [];
+    const evs = [];
+    const explicitBuf = [];
+    const pushAsCard = (entry, fallbackKind, out) => {
       if (!entry) return;
       if (typeof entry === "string" && entry.trim()) {
         out.push({ kind: fallbackKind, title: entry.trim(), props: [], collections: [] });
@@ -427,21 +486,44 @@
         }
       }
     };
-    for (const item of gwt) {
+    const flushExplicit = () => {
+      if (explicitBuf.length) {
+        evs.push({
+          type: "GwtTimelineAdded",
+          slc: insertAt,
+          isEmd: !!isEmd,
+          rmoId: rmoId || "",
+          cards: explicitBuf.splice(0, explicitBuf.length),
+        });
+      }
+    };
+    const listOf = (v) => (Array.isArray(v) ? v : v != null ? [v] : []);
+    for (const item of arr) {
       if (!item || typeof item !== "object") continue;
       if (item.kind && item.title) {
-        pushAsCard(item, String(item.kind).toLowerCase());
+        pushAsCard(item, String(item.kind).toLowerCase(), explicitBuf);
         continue;
       }
-      const listOf = (v) => (Array.isArray(v) ? v : v != null ? [v] : []);
-      listOf(item.given).forEach((g) => pushAsCard(g, "evt"));
-      listOf(item.when).forEach((w) => pushAsCard(w, "com"));
-      listOf(item.then).forEach((t) => pushAsCard(t, "evt"));
+      flushExplicit();
+      const scenarioCards = [];
+      listOf(item.given).forEach((g) => pushAsCard(g, "evt", scenarioCards));
+      listOf(item.when).forEach((w) => pushAsCard(w, "com", scenarioCards));
+      listOf(item.then).forEach((t) => pushAsCard(t, "evt", scenarioCards));
       if (!item.given && !item.when && !item.then && (item.title || item.text)) {
-        pushAsCard(item, "evt");
+        pushAsCard(item, "evt", scenarioCards);
+      }
+      if (scenarioCards.length) {
+        evs.push({
+          type: "GwtTimelineAdded",
+          slc: insertAt,
+          isEmd: !!isEmd,
+          rmoId: rmoId || "",
+          cards: scenarioCards,
+        });
       }
     }
-    return out;
+    flushExplicit();
+    return evs;
   }
 
   function appendAnnotationEvents(evs, insertAt, rmoId, p) {
@@ -452,10 +534,7 @@
       }
     }
     if (Array.isArray(p.gwt) && p.gwt.length) {
-      const cards = normalizeGwtCards(p.gwt);
-      if (cards.length) {
-        evs.push({ type: "GwtTimelineAdded", slc: insertAt, isEmd: false, rmoId: rmoId || "", cards });
-      }
+      evs.push(...buildGwtTimelineEvents(p.gwt, insertAt, false, rmoId));
     }
   }
 
@@ -471,14 +550,40 @@
         return api.getBoardHtml();
       case "export_ast":
         return api.exportAst({ download: !!p.download });
-      case "list_workflows":
+      case "list_workflows": {
+        const edit = window.emdEdit;
+        if (edit && edit.session && edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          return (st.wfls || []).map((w, i) => ({
+            n: w.n || i + 1,
+            goal: w.goal,
+            start: w.start,
+            end: w.end,
+            span: w.end >= w.start && w.start >= 1 ? w.end - w.start + 1 : 0,
+            startLabel: w.end >= w.start && w.start >= 1 ? stateSliceLabel(st, w.start) : "",
+            endLabel: w.end >= w.start && w.start >= 1 ? stateSliceLabel(st, w.end) : "",
+          }));
+        }
         return api.listWorkflows();
+      }
       case "list_slices":
         return api.listSlices();
-      case "list_users":
+      case "list_users": {
+        const edit = window.emdEdit;
+        if (edit && edit.session && edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          return (st.usrs || []).map((u) => ({ name: u.name, lane: u.lane }));
+        }
         return api.listUsers();
-      case "list_services":
+      }
+      case "list_services": {
+        const edit = window.emdEdit;
+        if (edit && edit.session && edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          return (st.svcs || []).map((s) => ({ name: s.name, lane: s.lane }));
+        }
         return api.listServices();
+      }
       case "list_cards":
         return api.listCards(p);
       case "list_joins":
@@ -558,14 +663,14 @@
         return { slc: at, goal };
       }
       case "edit_rename_workflow": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const wflIndex = Number(p.wflIndex);
         const goal = String(p.goal || "").trim();
         if (!Number.isFinite(wflIndex) || wflIndex < 0) throw new Error("Invalid wflIndex.");
         if (!goal) throw new Error("goal is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "WorkflowRenamed", wflIndex, goal }]);
-          return { wflIndex, goal };
+          return { wflIndex, goal, appliedCursor: edit.session.cursor };
         }
         const wfls = edit.wflList(edit.session.board);
         const target = wfls[wflIndex];
@@ -574,15 +679,15 @@
         spanEl.textContent = goal;
         edit.commitNow();
         notifyBoardChanged();
-        return { wflIndex, goal };
+        return { wflIndex, goal, appliedCursor: edit.session.cursor };
       }
       case "edit_add_user": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const name = String(p.name || "").trim();
         if (!name) throw new Error("name is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "UserAdded", name }]);
-          return { name };
+          return { name, appliedCursor: edit.session.cursor };
         }
         edit.beginDraft();
         const ok = edit.addUser(edit.session.board, edit.session.root, name);
@@ -594,15 +699,15 @@
         edit.retileNow();
         edit.afterPaint();
         notifyBoardChanged();
-        return { name };
+        return { name, appliedCursor: edit.session.cursor };
       }
       case "edit_add_service": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const name = String(p.name || "").trim();
         if (!name) throw new Error("name is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "ServiceAdded", name }]);
-          return { name };
+          return { name, appliedCursor: edit.session.cursor };
         }
         edit.beginDraft();
         const ok = edit.addService(edit.session.board, edit.session.root, name);
@@ -614,10 +719,10 @@
         edit.retileNow();
         edit.afterPaint();
         notifyBoardChanged();
-        return { name };
+        return { name, appliedCursor: edit.session.cursor };
       }
       case "edit_rename_lane": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const band = String(p.band || "").toLowerCase();
         const lane = String(p.lane || "").trim();
         const name = String(p.name || "").trim();
@@ -626,7 +731,7 @@
         }
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "LaneRenamed", band, lane, name }]);
-          return { band, lane, name };
+          return { band, lane, name, appliedCursor: edit.session.cursor };
         }
         const row = edit
           .rowsOf(edit.session.board)
@@ -637,7 +742,7 @@
         edit.commitNow();
         if (typeof edit.refreshLaneMetrics === "function") edit.refreshLaneMetrics();
         notifyBoardChanged();
-        return { band, lane, name };
+        return { band, lane, name, appliedCursor: edit.session.cursor };
       }
       case "edit_add_slice": {
         const edit = requireEdit(p);
@@ -715,12 +820,12 @@
         return st === "pro" ? { slc: at, rightSlc: at + 1, type: "pro" } : { slc: at, type: st };
       }
       case "edit_remove_slice": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const slc = Number(p.slc);
         if (!Number.isFinite(slc) || slc < 1) throw new Error("Valid 1-based slc is required.");
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "SliceRemoved", slc }]);
-          return { removedSlc: slc };
+          return { removedSlc: slc, appliedCursor: edit.session.cursor };
         }
         edit.beginDraft();
         const ok = edit.removeColumn(edit.session.board, edit.session.root, slc);
@@ -732,7 +837,7 @@
         edit.retileNow();
         edit.afterPaint();
         notifyBoardChanged();
-        return { removedSlc: slc };
+        return { removedSlc: slc, appliedCursor: edit.session.cursor };
       }
       case "edit_add_card": {
         const edit = requireEdit();
@@ -872,13 +977,13 @@
         return { cardId, updated: true };
       }
       case "edit_remove_card": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const cardId = String(p.cardId || "").trim();
         if (!cardId) throw new Error("cardId is required.");
         if (!document.getElementById(cardId)) throw new Error("Card not found: " + cardId);
         if (edit.canUsePureEvents && edit.canUsePureEvents()) {
           runEventsEdit(edit, [{ type: "CardRemoved", cardId }]);
-          return { removedCardId: cardId };
+          return { removedCardId: cardId, appliedCursor: edit.session.cursor };
         }
         edit.beginDraft();
         const el = document.getElementById(cardId);
@@ -887,7 +992,7 @@
         edit.retileNow();
         edit.afterPaint();
         notifyBoardChanged();
-        return { removedCardId: cardId };
+        return { removedCardId: cardId, appliedCursor: edit.session.cursor };
       }
       case "edit_add_join": {
         const edit = requireEdit(p);
@@ -979,24 +1084,23 @@
             : p.given || p.when || p.then
               ? [{ given: p.given, when: p.when, then: p.then }]
               : [];
-        const cards = normalizeGwtCards(rawInput);
-        if (!cards.length) {
+        const gwtEvs = buildGwtTimelineEvents(
+          rawInput,
+          slc,
+          !!p.isEmd,
+          p.rmoId ? String(p.rmoId) : ""
+        );
+        const cardCount = gwtEvs.reduce((sum, ev) => sum + (ev.cards ? ev.cards.length : 0), 0);
+        if (!cardCount) {
           throw new Error("Provide non-empty gwt ([{given, when, then}]) or cards ([{kind, title, props}]).");
         }
-        runEventsEdit(edit, [
-          {
-            type: "GwtTimelineAdded",
-            slc,
-            isEmd: !!p.isEmd,
-            rmoId: p.rmoId ? String(p.rmoId) : "",
-            cards,
-          },
-        ]);
+        runEventsEdit(edit, gwtEvs);
         const nextSt = projectCurrentState(edit);
         return {
           slc,
           slcLabel: stateSliceLabel(nextSt, slc),
-          cardCount: cards.length,
+          timelineCount: gwtEvs.length,
+          cardCount,
           cursor: edit.session.cursor,
           appliedCursor: edit.session.cursor,
         };
@@ -1043,16 +1147,21 @@
         };
       }
       case "seek_history": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const cur = edit.currentHead();
         const maxLen = edit.headLength(cur);
         const target = Math.max(0, Math.min(Number(p.cursor) || 0, maxLen));
         edit.showStep(target);
         notifyBoardChanged();
-        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor, max: maxLen };
+        return {
+          headId: cur ? cur.id : "main",
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+          max: maxLen,
+        };
       }
       case "fork_branch": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         edit.forkHere();
         const cur = edit.currentHead();
         if (cur && typeof p.name === "string" && p.name.trim()) {
@@ -1061,32 +1170,49 @@
           edit.syncHistoryUi();
         }
         notifyBoardChanged();
-        return { headId: cur ? cur.id : "", name: cur ? cur.name : "", cursor: edit.session.cursor };
+        return {
+          headId: cur ? cur.id : "",
+          name: cur ? cur.name : "",
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "switch_branch": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const headId = String(p.headId || "").trim();
         if (!headId) throw new Error("headId is required.");
         edit.switchHead(headId);
         notifyBoardChanged();
-        return { headId, cursor: edit.session.cursor };
+        return {
+          headId,
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "undo": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const cur = edit.currentHead();
         const next = Math.max(0, (edit.session.cursor || 0) - 1);
         edit.showStep(next);
         notifyBoardChanged();
-        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor };
+        return {
+          headId: cur ? cur.id : "main",
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "redo": {
-        const edit = requireEdit();
+        const edit = requireEdit(p);
         const cur = edit.currentHead();
         const maxLen = edit.headLength(cur);
         const next = Math.min(maxLen, (edit.session.cursor || 0) + 1);
         edit.showStep(next);
         notifyBoardChanged();
-        return { headId: cur ? cur.id : "main", cursor: edit.session.cursor };
+        return {
+          headId: cur ? cur.id : "main",
+          cursor: edit.session.cursor,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "add_command_slice": {
         const edit = requireEdit(p);
@@ -1117,6 +1243,8 @@
           evs.push({ type: "ServiceAdded", name: "Service" });
         }
         const props = normalizeProps(p.props);
+        const comProps = Array.isArray(p.comProps) ? normalizeProps(p.comProps) : props;
+        const evtProps = Array.isArray(p.evtProps) ? normalizeProps(p.evtProps) : props;
         const collections = normalizeCollections(p.collections);
         const scrWire = buildWireFromParams(p, "com-data", commandTitle);
         const scrId = edit.uniqueId(board, "scr", screenTitle);
@@ -1136,8 +1264,8 @@
             collections: [],
             wire: scrWire,
           },
-          { type: "CardAdded", id: comId, slc: target.insertAt, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections },
-          { type: "CardAdded", id: evtId, slc: target.insertAt, band: "lba", lane: serviceLane, kind: "evt", title: eventTitle, props, collections: [] }
+          { type: "CardAdded", id: comId, slc: target.insertAt, band: "mba", lane: "", kind: "com", title: commandTitle, props: comProps, collections },
+          { type: "CardAdded", id: evtId, slc: target.insertAt, band: "lba", lane: serviceLane, kind: "evt", title: eventTitle, props: evtProps, collections: [] }
         );
         appendAnnotationEvents(evs, target.insertAt, null, p);
         runEventsEdit(edit, evs);
@@ -1256,6 +1384,8 @@
           evs.push({ type: "ServiceAdded", name: "Service" });
         }
         const props = normalizeProps(p.props);
+        const comProps = Array.isArray(p.comProps) ? normalizeProps(p.comProps) : props;
+        const evtProps = Array.isArray(p.evtProps) ? normalizeProps(p.evtProps) : props;
         const todoProps = Array.isArray(p.todoProps) ? normalizeProps(p.todoProps) : props;
         const proProps = normalizeProps(p.proProps);
         const collections = normalizeCollections(p.collections);
@@ -1269,8 +1399,8 @@
           { type: "CardAdded", id: rmoId, slc: target.insertAt, band: "mba", lane: "", kind: "rmo", title: todoTitle, props: todoProps, collections },
           { type: "CardAdded", id: proLId, slc: target.insertAt, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
           { type: "CardAdded", id: proRId, slc: target.insertAt + 1, band: "uba", lane: userLane, kind: "pro", title: processorTitle, props: proProps, collections: [] },
-          { type: "CardAdded", id: comId, slc: target.insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props, collections: [] },
-          { type: "CardAdded", id: evtId, slc: target.insertAt + 1, band: "lba", lane: svcLane, kind: "evt", title: eventTitle, props, collections: [] }
+          { type: "CardAdded", id: comId, slc: target.insertAt + 1, band: "mba", lane: "", kind: "com", title: commandTitle, props: comProps, collections: [] },
+          { type: "CardAdded", id: evtId, slc: target.insertAt + 1, band: "lba", lane: svcLane, kind: "evt", title: eventTitle, props: evtProps, collections: [] }
         );
         for (const srcId of srcIds) {
           evs.push({ type: "JoinAdded", fromId: srcId, toId: rmoId });
@@ -1331,7 +1461,7 @@
       } catch (_) {}
     });
 
-    ws.addEventListener("message", (event) => {
+    ws.addEventListener("message", async (event) => {
       let msg;
       try {
         msg = JSON.parse(String(event.data || ""));
@@ -1340,6 +1470,9 @@
       }
       if (!msg || msg.id == null || !msg.method) return;
       try {
+        if (!window.emdEdit && typeof mcpBase !== "undefined" && mcpBase) {
+          await loadHeadlessEditScripts();
+        }
         const result = dispatch(msg.method, msg.params);
         ws.send(JSON.stringify({ id: msg.id, result }));
       } catch (err) {
@@ -1388,6 +1521,9 @@
       document.addEventListener("click", onDocClick);
     }
     session = { stopped: false, ws: null, timer: 0, delayMs: 1500, onModulesChanged, onDocClick };
+    if (!window.emdEdit || !window.emdEdit.session) {
+      loadHeadlessEditScripts().catch(() => {});
+    }
     connect();
   }
 

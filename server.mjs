@@ -493,7 +493,7 @@ const TOOLS = [
     name: "edit_update_card",
     requiresCapability: "edit",
     description:
-      "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, update props/collections, or update screen wireframe. NOTE: SCR cards store example data in `wire` (`dataProp`/`value`), NOT `props` (passing non-empty `props` on a SCR is rejected). Returns appliedCursor.",
+      "Edit an existing card (EVT, COM, RMO, SCR, PRO, ERR): rename title, move lane, replace props/collections, or update screen wireframe (`wire`). Invariants: (1) At least one field must be provided. (2) SCR cards store example data inside `wire` (`dataProp`/`value`), NOT in `props` (passing non-empty `props` on a SCR rejects). (3) `props`/`collections` replace the card's list rather than merging. Works cleanly with or without visual Edit mode toggled on. Returns { cardId, updatedEvents, appliedCursor }.",
     inputSchema: {
       type: "object",
       properties: {
@@ -510,6 +510,7 @@ const TOOLS = [
         },
         collections: { type: "array", items: { type: "object" } },
         wire: { type: "object" },
+        expectedCursor: { type: "number" },
       },
       required: ["cardId"],
     },
@@ -572,19 +573,19 @@ const TOOLS = [
     name: "edit_add_gwt",
     requiresCapability: "edit",
     description:
-      "Attach a Given/When/Then test timeline to an existing slice on the connected live board without reloading. Provide either `gwt` (`[{ given?, when?, then? }]`) or explicit `cards` (`[{ kind: 'evt'|'com'|'rmo'|'err', title, props?, collections? }]`). Returns { slc, slcLabel, cardCount, cursor, appliedCursor }.",
+      "Attach one or more Given/When/Then test timelines to an existing slice on the connected live board without reloading. Invariants: (1) `slc` must be within 1..sliceCount. (2) In `gwt`, EACH `{ given?, when?, then? }` scenario object emits its OWN separate GWT timeline (`GwtTimelineAdded`), whereas `cards` (`[{ kind, title, props?, collections? }]`) builds a single explicit timeline (and if both are supplied, `cards` takes precedence). Works cleanly without enabling visual Edit mode. Returns { slc, slcLabel, timelineCount, cardCount, cursor, appliedCursor }.",
     inputSchema: {
       type: "object",
       properties: {
         slc: { type: "number", description: "1-based flat slice index." },
         gwt: {
           type: "array",
-          description: "Each element becomes cards in one GWT timeline: { given?: string|obj|array, when?: string|obj|array, then?: string|obj|array }.",
+          description: "Array of scenario objects; each `{ given?, when?, then? }` object creates a separate GWT timeline (or use `cards` for one explicit card list).",
           items: { type: "object" },
         },
         cards: {
           type: "array",
-          description: "Explicit GWT card sequence: [{ kind: 'evt'|'com'|'rmo'|'err', title, props?, collections? }].",
+          description: "Explicit single-timeline GWT card sequence: [{ kind: 'evt'|'com'|'rmo'|'err', title, props?, collections? }].",
           items: { type: "object" },
         },
         isEmd: { type: "boolean" },
@@ -640,7 +641,7 @@ const TOOLS = [
     name: "add_command_slice",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert one complete COM slice (SCR + COM + EVT) in a single event transaction. Requires a pure-events board (created with create_board or compile_emd({embedEvents:true})). Invariants: (1) If wflIndex is provided, it MUST be within 0..wfls.length-1 (out-of-range throws an error; use edit_add_workflow first). (2) Omit `at` to append to the selected workflow automatically without collision; if `at` is given, it inserts at 1-based slice position `at` (and throws when `strict: true` and `at <= sliceCount` unless `insert: true`). (3) Within-slice SCR->COM->EVT connections are implicit and NO redundant JoinAdded events are stored. Returns { slc, slcLabel, scrId, comId, evtId, cursor, appliedCursor, sliceCount, workflowCount }.",
+      "Atomically append/insert one complete COM slice (SCR + COM + EVT) in a single event transaction. Requires a pure-events board (created with create_board or compile_emd({embedEvents:true})). Invariants: (1) If wflIndex is provided, it MUST be within 0..wfls.length-1 (out-of-range throws; call edit_add_workflow first). (2) Omit `at` to append cleanly to the selected workflow without collision; `at` inserts at 1-based slice index (and throws when `strict: true` and `at <= sliceCount` unless `insert: true`). (3) Never leak transient inputs or credentials (e.g. `password`) into persisted EVTs: pass `comProps` for COM-only fields and `evtProps` for EVT fields (either defaults to `props` when omitted). (4) Within-slice SCR->COM->EVT connections are implicit and NOT stored in data-joins. Works directly without toggling visual Edit UI on. Returns { slc, slcLabel, scrId, comId, evtId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
@@ -656,6 +657,25 @@ const TOOLS = [
         serviceLane: { type: "string" },
         props: {
           type: "array",
+          description: "Default properties for both COM and EVT (overridden by `comProps` and `evtProps`).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        comProps: {
+          type: "array",
+          description: "Optional properties specifically for COM (use with `evtProps` so secrets like passwords or transient inputs do not leak into EVT).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        evtProps: {
+          type: "array",
+          description: "Optional persisted fact properties specifically for EVT (defaults to `props`).",
           items: {
             type: "object",
             properties: { name: { type: "string" }, value: { type: "string" } },
@@ -673,7 +693,7 @@ const TOOLS = [
         maps: { type: "array", items: { type: "string" } },
         gwt: {
           type: "array",
-          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          description: "Optional Given/When/Then scenarios. Each `{ given?, when?, then? }` object emits its own timeline.",
           items: { type: "object" },
         },
         expectedCursor: { type: "number" },
@@ -685,7 +705,7 @@ const TOOLS = [
     name: "add_read_model_slice",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert an RMO read-model slice (with optional upstream cross-slice EVT->RMO joins and optional UBA SCR). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly to the selected workflow (`w.end + 1`). (2) `sourceEventIds` are strictly validated: must be earlier EVT cards (`from.slc < insertAt`) from ONE SVC lane only. (3) Within-slice RMO->SCR is implicit and NOT stored in data-joins. Returns { slc, slcLabel, rmoId, scrId, cursor, appliedCursor, sliceCount, workflowCount }.",
+      "Atomically append/insert an RMO read-model slice (with optional upstream cross-slice EVT->RMO joins and optional UBA SCR). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the selected workflow (`w.end + 1`). (2) `sourceEventIds` must be earlier EVT cards (`from.slc < insertAt`) from ONE SVC lane only (use add_processor_unit to bridge across services). (3) Every property on RMO (or `screenFields` bound to RMO) must trace back via `sourceEventIds` or a MAP note for Information Correctness. (4) Within-slice RMO->SCR is implicit and NOT stored in data-joins. Works directly without toggling visual Edit UI on. Returns { slc, slcLabel, rmoId, scrId, cursor, appliedCursor, sliceCount, workflowCount }.",
     inputSchema: {
       type: "object",
       properties: {
@@ -713,7 +733,7 @@ const TOOLS = [
         maps: { type: "array", items: { type: "string" } },
         gwt: {
           type: "array",
-          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          description: "Optional Given/When/Then scenarios. Each `{ given?, when?, then? }` object emits its own timeline.",
           items: { type: "object" },
         },
         expectedCursor: { type: "number" },
@@ -725,7 +745,7 @@ const TOOLS = [
     name: "add_processor_unit",
     requiresCapability: "edit",
     description:
-      "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the workflow's last slice. (2) `sourceEventIds` must reference earlier EVT cards from ONE source SVC lane; the target COM->EVT writes to `targetServiceLane`. (3) Only cross-slice `sourceEventIds->rmoId` joins are stored; within-unit PRO/COM/EVT links are implicit. (4) Use `proProps` when the external PRO introduces new data (renders white data-introducing PRO card with top-right gear). Returns appliedCursor.",
+      "Atomically append/insert a locked 2-slice split-gear PRO unit (TODO RMO -> PRO -> COM -> cross-service EVT). Requires a pure-events board. Invariants: (1) Out-of-range `wflIndex` throws; omitting `at` appends cleanly after the workflow's last slice. (2) `sourceEventIds` must reference earlier EVT cards from ONE source SVC lane; the target COM->EVT writes to `targetServiceLane`. (3) Only cross-slice `sourceEventIds->rmoId` joins are stored; within-unit PRO/COM/EVT links are implicit. (4) Use `proProps` when the external PRO introduces new data (renders white data-introducing PRO card with top-right gear), and optional `comProps` / `evtProps` / `todoProps` to keep COM, EVT, and TODO RMO fields distinct. Works directly without toggling visual Edit UI on. Returns appliedCursor.",
     inputSchema: {
       type: "object",
       properties: {
@@ -743,7 +763,25 @@ const TOOLS = [
         targetServiceLane: { type: "string" },
         props: {
           type: "array",
-          description: "Properties for COM and EVT (also used on TODO RMO unless todoProps is provided).",
+          description: "Default properties for COM, EVT, and TODO RMO (overridden individually by comProps, evtProps, todoProps).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        comProps: {
+          type: "array",
+          description: "Optional distinct properties for COM (defaults to `props`).",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name"],
+          },
+        },
+        evtProps: {
+          type: "array",
+          description: "Optional distinct properties for EVT (defaults to `props`).",
           items: {
             type: "object",
             properties: { name: { type: "string" }, value: { type: "string" } },
@@ -772,7 +810,7 @@ const TOOLS = [
         maps: { type: "array", items: { type: "string" } },
         gwt: {
           type: "array",
-          description: "Optional Given/When/Then timelines. Each element accepts { given?, when?, then? } or { kind, title, props?, collections? }.",
+          description: "Optional Given/When/Then scenarios. Each `{ given?, when?, then? }` object emits its own timeline.",
           items: { type: "object" },
         },
         expectedCursor: { type: "number" },
