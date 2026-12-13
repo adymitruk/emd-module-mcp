@@ -479,6 +479,13 @@ export function createLocalBoardRegistry({ builder, renderEventsBoardHtml, analy
         return listJoins(renderHtml(session));
       case "get_property_flow":
         return getPropertyFlow(renderHtml(session), p);
+      case "search_board": {
+        const query = String(p.query != null ? p.query : "").trim();
+        if (!query) throw new Error("query is required.");
+        const limit = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : 200;
+        const matches = builder.searchBoardState(project(session), query, limit);
+        return { query, count: matches.length, matches };
+      }
       case "analyze_board": {
         if (!analyzerCore) throw new Error("Analyzer core module is not available.");
         const st = project(session);
@@ -729,6 +736,60 @@ export function createLocalBoardRegistry({ builder, renderEventsBoardHtml, analy
         if (!evs.length) throw new Error("No update fields specified.");
         appendEvents(session, evs);
         return { cardId, updatedEvents: evs.length, appliedCursor: session.cursor };
+      }
+      case "edit_rename_event": {
+        assertCursor(session, p);
+        const st = project(session);
+        const cardId = String(p.cardId || "").trim();
+        const newTitle = String(p.newTitle != null ? p.newTitle : p.title || "").trim();
+        if (!cardId) throw new Error("cardId is required.");
+        if (!newTitle) throw new Error("newTitle is required.");
+        const card = st.cardsById && st.cardsById[cardId];
+        if (!card) throw new Error(`Card not found: ${cardId}`);
+        if (String(card.kind || "").toLowerCase() !== "evt") {
+          throw new Error(`Card ${cardId} is '${card.kind}', expected 'evt'. Use edit_update_card for non-EVT titles.`);
+        }
+        const oldTitle = String(card.title || "").trim();
+        const propagate = p.propagate !== false;
+        if (oldTitle !== newTitle) {
+          appendEvents(session, [{ type: "EventRenamed", cardId, oldTitle, newTitle, propagate }]);
+        }
+        return { ok: true, cardId, oldTitle, newTitle, propagate, appliedCursor: session.cursor };
+      }
+      case "edit_rename_property": {
+        assertCursor(session, p);
+        const st = project(session);
+        const cardId = String(p.cardId || "").trim();
+        const oldName = String(p.oldName || "").trim();
+        const newName = String(p.newName || "").trim();
+        if (!cardId || !oldName || !newName) throw new Error("cardId, oldName, and newName are required.");
+        const card = st.cardsById && st.cardsById[cardId];
+        if (!card) throw new Error(`Card not found: ${cardId}`);
+        const plan = builder.analyzePropertyRename(st, cardId, oldName, newName);
+        if (oldName !== newName) {
+          appendEvents(session, [
+            {
+              type: "PropertyRenamed",
+              cardId,
+              oldName,
+              newName,
+              propagated: !!plan.propagated,
+            },
+          ]);
+        }
+        return {
+          ok: true,
+          cardId,
+          oldName,
+          newName,
+          propagated: !!plan.propagated,
+          reason: plan.reason,
+          affectedCards: plan.affectedCards,
+          affectedWireframes: plan.affectedWireframes,
+          affectedMaps: plan.affectedMaps,
+          affectedGwts: plan.affectedGwts,
+          appliedCursor: session.cursor,
+        };
       }
       case "edit_remove_card": {
         assertCursor(session, p);

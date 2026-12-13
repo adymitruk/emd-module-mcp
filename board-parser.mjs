@@ -648,6 +648,115 @@ export function listJoins(html) {
   return analyzeHtml(html).joins.map(({ fromEl, toEl, joinId, ...rest }) => rest);
 }
 
+export function searchBoard(html, params) {
+  const p = params && typeof params === "object" ? params : {};
+  const query = String(p.query != null ? p.query : "").trim();
+  const limit = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : 200;
+  if (!query) return { query: "", count: 0, matches: [] };
+  const evMatch = String(html || "").match(/<script\b[^>]*id=["']emd-events["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (evMatch) {
+    try {
+      const parsed = JSON.parse(evMatch[1].replace(/<\\\/script>/gi, "</script>"));
+      const events = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.events) ? parsed.events : null;
+      if (events && events.length) {
+        const b = getBuilder();
+        const matches = b.searchBoardState(b.projectEvents(events), query, limit);
+        return { query, count: matches.length, matches };
+      }
+    } catch (_) {}
+  }
+  const info = analyzeHtml(html);
+  const needle = query.toLowerCase();
+  const matches = [];
+  const push = (m) => {
+    if (matches.length < limit) matches.push(m);
+  };
+  (info.wfls || []).forEach((w) => {
+    const goal = String(w.goal || "").trim();
+    if (goal.toLowerCase().includes(needle)) {
+      const slc = Number(w.start) || 1;
+      push({
+        matchKind: "workflow",
+        slc,
+        cardId: null,
+        cardTitle: goal,
+        label: `WFL (${info.slcLbl(slc)}): ${goal}`,
+        matchText: goal,
+      });
+    }
+  });
+  (info.cards || []).forEach((c) => {
+    const slc = Number(c.slc) || 1;
+    const slcLabel = info.slcLbl(slc);
+    const cardKind = String(c.kind || "").toLowerCase();
+    const kindU = cardKind.toUpperCase();
+    if (String(c.title || "").toLowerCase().includes(needle)) {
+      push({
+        matchKind: "card",
+        slc,
+        cardId: c.id,
+        cardKind,
+        cardTitle: c.title,
+        label: `${kindU} ${c.title} (${slcLabel})`,
+        matchText: c.title,
+      });
+    }
+    propPairs(c.el).forEach((pr) => {
+      if (pr.name.toLowerCase().includes(needle) || pr.value.toLowerCase().includes(needle)) {
+        push({
+          matchKind: "prop",
+          slc,
+          cardId: c.id,
+          cardKind,
+          cardTitle: c.title,
+          prop: pr.name,
+          value: pr.value,
+          label: pr.value ? `${c.title}: ${pr.name} = ${pr.value} · ${kindU}` : `${c.title}: ${pr.name} · ${kindU}`,
+          matchText: pr.value ? `${pr.name} ${pr.value}` : pr.name,
+        });
+      }
+    });
+    collections(c.el).forEach((col) => {
+      col.rows.forEach((row) => {
+        row.forEach((cell) => {
+          const hit = cell.name.toLowerCase().includes(needle) || cell.value.toLowerCase().includes(needle);
+          if (hit) {
+            push({
+              matchKind: cell.name ? "prop" : "card",
+              slc,
+              cardId: c.id,
+              cardKind,
+              cardTitle: c.title,
+              prop: cell.name || "",
+              value: cell.value || "",
+              label: cell.name ? `${c.title}: ${cell.name} = ${cell.value} · ${kindU}` : `${kindU} ${c.title}: ${cell.value}`,
+              matchText: cell.name ? `${cell.name} ${cell.value}` : cell.value,
+            });
+          }
+        });
+      });
+    });
+    findAll(c.el, (el) => el.attrs && (el.attrs["data-prop"] || hasClass(el, "wire-field") || hasClass(el, "wire-chip") || hasClass(el, "wire-btn"))).forEach((el) => {
+      const pName = (el.attrs && el.attrs["data-prop"]) || "";
+      const txt = cleanText(el) || (el.attrs && el.attrs.value) || "";
+      if (pName.toLowerCase().includes(needle) || txt.toLowerCase().includes(needle)) {
+        push({
+          matchKind: pName ? "prop" : "card",
+          slc,
+          cardId: c.id,
+          cardKind,
+          cardTitle: c.title,
+          prop: pName || undefined,
+          value: txt || undefined,
+          label: pName ? `${c.title}: ${pName}${txt ? ` = ${txt}` : ""} · ${kindU}` : `${kindU} ${c.title} (${txt})`,
+          matchText: pName ? `${pName} ${txt}` : txt,
+        });
+      }
+    });
+  });
+  return { query, count: matches.length, matches };
+}
+
 function scrPropSites(scr) {
   const sites = [];
   findAll(scr, (el) => el.attrs && el.attrs["data-prop"] != null).forEach((el) => {

@@ -590,6 +590,53 @@
         return api.listJoins();
       case "get_property_flow":
         return api.getPropertyFlow(p);
+      case "search_board": {
+        const query = String(p.query != null ? p.query : "").trim();
+        if (!query) throw new Error("query is required.");
+        const limit = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : 200;
+        const edit = window.emdEdit;
+        let matches = [];
+        if (window.emdBuilder && edit && edit.session && edit.canUsePureEvents && edit.canUsePureEvents()) {
+          matches = window.emdBuilder.searchBoardState(projectCurrentState(edit), query, limit);
+        } else {
+          const needle = query.toLowerCase();
+          const board = document.querySelector(".emd .board, .board");
+          if (board) {
+            board.querySelectorAll(".cell:not(.gwt) article[id]").forEach((card) => {
+              if (matches.length >= limit) return;
+              const slcEl = card.closest("[data-slc]");
+              const slc = slcEl ? parseInt(slcEl.dataset.slc, 10) || 1 : 1;
+              const cardKind = card.classList.contains("evt")
+                ? "evt"
+                : card.classList.contains("com")
+                  ? "com"
+                  : card.classList.contains("rmo")
+                    ? "rmo"
+                    : card.classList.contains("pro")
+                      ? "pro"
+                      : "scr";
+              const kindU = cardKind.toUpperCase();
+              const title = (card.querySelector(":scope > h2, :scope > h3, :scope > h4")?.textContent || card.id).trim();
+              if (title.toLowerCase().includes(needle)) {
+                matches.push({ matchKind: "card", slc, cardId: card.id, cardKind, cardTitle: title, label: `${kindU} ${title} (SLC${slc})`, matchText: title });
+              }
+              card.querySelectorAll("dl.props dt").forEach((dt) => {
+                if (matches.length >= limit) return;
+                const pName = (dt.textContent || "").trim();
+                const dd = dt.nextElementSibling && dt.nextElementSibling.tagName === "DD" ? dt.nextElementSibling : null;
+                const pVal = dd ? (dd.textContent || "").trim() : "";
+                if (pName.toLowerCase().includes(needle) || pVal.toLowerCase().includes(needle)) {
+                  matches.push({ matchKind: "prop", slc, cardId: card.id, cardKind, cardTitle: title, prop: pName, value: pVal, label: pVal ? `${title}: ${pName} = ${pVal} · ${kindU}` : `${title}: ${pName} · ${kindU}`, matchText: pVal ? `${pName} ${pVal}` : pName });
+                }
+              });
+            });
+          }
+        }
+        if (p.lockFirst && matches.length && api && typeof api.focusSearchMatch === "function") {
+          api.focusSearchMatch(matches[0]);
+        }
+        return { query, count: matches.length, matches };
+      }
       case "get_view_prefs":
         return api.getViewPrefs();
       case "set_view_prefs":
@@ -975,6 +1022,68 @@
         edit.afterPaint();
         notifyBoardChanged();
         return { cardId, updated: true };
+      }
+      case "edit_rename_event": {
+        const edit = requireEdit(p);
+        const cardId = String(p.cardId || "").trim();
+        const newTitle = String(p.newTitle != null ? p.newTitle : p.title || "").trim();
+        if (!cardId || !newTitle) throw new Error("cardId and newTitle are required.");
+        if (edit.canUsePureEvents && edit.canUsePureEvents()) {
+          const st = projectCurrentState(edit);
+          const card = st.cardsById && st.cardsById[cardId];
+          if (!card) throw new Error("Card not found: " + cardId);
+          if (String(card.kind || "").toLowerCase() !== "evt") {
+            throw new Error(`Card ${cardId} is '${card.kind}', expected 'evt'.`);
+          }
+          const oldTitle = String(card.title || "").trim();
+          const propagate = p.propagate !== false;
+          if (oldTitle !== newTitle) {
+            runEventsEdit(edit, [{ type: "EventRenamed", cardId, oldTitle, newTitle, propagate }]);
+          }
+          return { ok: true, cardId, oldTitle, newTitle, propagate, appliedCursor: edit.session.cursor };
+        }
+        const el = document.getElementById(cardId);
+        if (!el || !el.classList.contains("evt")) throw new Error("EVT card not found: " + cardId);
+        const hdr = el.querySelector(":scope > h2");
+        const oldTitle = hdr ? hdr.textContent.trim() : "";
+        edit.beginDraft();
+        if (hdr) hdr.textContent = newTitle;
+        edit.commitNow();
+        edit.retileNow();
+        edit.afterPaint();
+        notifyBoardChanged();
+        return { ok: true, cardId, oldTitle, newTitle, propagate: false, appliedCursor: edit.session.cursor };
+      }
+      case "edit_rename_property": {
+        const edit = requireEdit(p);
+        const cardId = String(p.cardId || "").trim();
+        const oldName = String(p.oldName || "").trim();
+        const newName = String(p.newName || "").trim();
+        if (!cardId || !oldName || !newName) throw new Error("cardId, oldName, and newName are required.");
+        if (!(edit.canUsePureEvents && edit.canUsePureEvents() && window.emdBuilder)) {
+          throw new Error("edit_rename_property requires a pure-events board.");
+        }
+        const st = projectCurrentState(edit);
+        if (!st.cardsById || !st.cardsById[cardId]) throw new Error("Card not found: " + cardId);
+        const plan = window.emdBuilder.analyzePropertyRename(st, cardId, oldName, newName);
+        if (oldName !== newName) {
+          runEventsEdit(edit, [
+            { type: "PropertyRenamed", cardId, oldName, newName, propagated: !!plan.propagated },
+          ]);
+        }
+        return {
+          ok: true,
+          cardId,
+          oldName,
+          newName,
+          propagated: !!plan.propagated,
+          reason: plan.reason,
+          affectedCards: plan.affectedCards,
+          affectedWireframes: plan.affectedWireframes,
+          affectedMaps: plan.affectedMaps,
+          affectedGwts: plan.affectedGwts,
+          appliedCursor: edit.session.cursor,
+        };
       }
       case "edit_remove_card": {
         const edit = requireEdit(p);

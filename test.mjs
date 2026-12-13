@@ -1150,3 +1150,130 @@ test("Headless local event-sourced board flow records build log, catches 3NF EVT
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MCP search_board, edit_rename_event, and edit_rename_property with uniqueness guards", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-rename-"));
+  const outHtml = path.join(tmpDir, "rename.emd.html");
+  const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "1" });
+  async function callTool(name, args) {
+    const res = await client.request("tools/call", { name, arguments: args });
+    assert.ok(!res.result.isError, `${name} failed: ${res.result.content[0].text}`);
+    const text = res.result.content[0].text;
+    try {
+      return { text, json: JSON.parse(text) };
+    } catch {
+      return { text, json: null };
+    }
+  }
+  try {
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "rename-test", version: "1.0.0" },
+    });
+    client.notify("notifications/initialized", {});
+
+    const created = await callTool("create_board", {
+      filePath: outHtml,
+      title: "Rename Spec",
+      users: ["Owner"],
+      services: ["Todos", "Notes"],
+      workflows: ["Create", "List", "Notes"],
+    });
+    const boardId = created.json.boardId;
+
+    const c1 = await callTool("add_command_slice", {
+      boardId,
+      wflIndex: 0,
+      commandTitle: "Add Todo",
+      eventTitle: "Todo Added",
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Milk" },
+      ],
+      screenFields: [{ name: "title", value: "Milk" }],
+    });
+    const r1 = await callTool("add_read_model_slice", {
+      boardId,
+      wflIndex: 1,
+      rmoTitle: "Open Todos",
+      props: [
+        { name: "todoId", value: "T-1" },
+        { name: "title", value: "Milk" },
+      ],
+      sourceEventIds: [c1.json.evtId],
+    });
+    assert.ok(r1.json.rmoId);
+    await callTool("edit_add_gwt", {
+      boardId,
+      slc: c1.json.slc,
+      given: [],
+      when: [{ kind: "COM", title: "Add Todo", props: [{ name: "todoId", value: "T-1" }] }],
+      then: [{ kind: "EVT", title: "Todo Added", props: [{ name: "todoId", value: "T-1" }] }],
+    });
+
+    // Unrelated workflow/service slice reusing 'title' AND a different 'noteLabel'
+    const c2 = await callTool("add_command_slice", {
+      boardId,
+      wflIndex: 2,
+      service: "Notes",
+      commandTitle: "Create Note",
+      eventTitle: "Note Created",
+      props: [
+        { name: "noteId", value: "N-1" },
+        { name: "sharedTag", value: "urgent" },
+      ],
+      screenFields: [
+        { name: "noteId", value: "N-1" },
+        { name: "sharedTag", value: "urgent" },
+      ],
+    });
+
+    // 1. search_board on local board
+    const sRes = await callTool("search_board", { boardId, query: "todoId" });
+    assert.ok(sRes.json.count >= 3, `expected >= 3 hits for todoId, got ${sRes.json.count}`);
+
+    // 2. Rename EVT title + verify in AST
+    const evRen = await callTool("edit_rename_event", {
+      boardId,
+      cardId: c1.json.evtId,
+      newTitle: "Task Added",
+    });
+    assert.equal(evRen.json.oldTitle, "Todo Added");
+    assert.equal(evRen.json.newTitle, "Task Added");
+    const ast1 = await callTool("get_ast", { boardId });
+    assert.match(ast1.text, /EVT Task Added/);
+
+    // 3. Unique property rename todoId -> taskId propagates across COM, EVT, RMO, GWT, with 0 analyzer issues
+    const pRen = await callTool("edit_rename_property", {
+      boardId,
+      cardId: c1.json.evtId,
+      oldName: "todoId",
+      newName: "taskId",
+    });
+    assert.equal(pRen.json.propagated, true, JSON.stringify(pRen.json));
+    const ast2 = await callTool("get_ast", { boardId });
+    assert.match(ast2.text, /taskId/);
+    assert.ok(!ast2.text.includes("todoId"), "todoId must be replaced across entire EMD");
+    const checkClean = await callTool("analyze_board", { boardId });
+    assert.equal(checkClean.json.issueCount, 0, JSON.stringify(checkClean.json.issues));
+
+    // 4. Collision guard: renaming 'taskId' -> 'noteId' (already exists) stays local (propagated: false)
+    const pCollide = await callTool("edit_rename_property", {
+      boardId,
+      cardId: c1.json.comId,
+      oldName: "taskId",
+      newName: "noteId",
+    });
+    assert.equal(pCollide.json.propagated, false);
+
+    // 5. Rename event on Note + save + test offline search_board
+    await callTool("save_board", { boardId, filePath: outHtml });
+    const offSearch = await callTool("search_board", { filePath: outHtml, query: "Task Added" });
+    assert.ok(offSearch.json.count >= 1, "offline search_board must find renamed EVT");
+    assert.ok(c2.json.evtId);
+  } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

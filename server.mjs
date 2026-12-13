@@ -19,6 +19,7 @@ import {
   listCards,
   listJoins,
   getPropertyFlow,
+  searchBoard,
 } from "./board-parser.mjs";
 import { createWsBridge } from "./ws-bridge.mjs";
 import { createLocalBoardRegistry, viewerUrlForPayload } from "./local-board.mjs";
@@ -220,6 +221,23 @@ const TOOLS = [
         cardId: { type: "string", description: "Optional card id filter" },
         waitForCursor: { type: "number" },
       },
+    },
+  },
+  {
+    name: "search_board",
+    description:
+      "Search cards (titles, props, values, collections, wireframes), workflows, MAPs, and GWTs across a board (live, local, or offline filePath). Set lockFirst=true on a live browser board to scroll & lock focus on the first hit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Substring query (case-insensitive)." },
+        limit: { type: "number", description: "Max matches to return (default 200)." },
+        lockFirst: { type: "boolean", description: "On live boards, lock and scroll to the first match." },
+        boardId: { type: "string" },
+        filePath: { type: "string" },
+        waitForCursor: { type: "number" },
+      },
+      required: ["query"],
     },
   },
   {
@@ -557,6 +575,40 @@ const TOOLS = [
       type: "object",
       properties: { cardId: { type: "string" } },
       required: ["cardId"],
+    },
+  },
+  {
+    name: "edit_rename_event",
+    requiresCapability: "edit",
+    description:
+      "Rename an EVT card (records EventRenamed in the append-only log). When propagate is true (default), references in downstream GWTs are updated too. Returns { ok, cardId, oldTitle, newTitle, propagate, appliedCursor }.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cardId: { type: "string" },
+        newTitle: { type: "string" },
+        propagate: { type: "boolean", description: "Default true." },
+        expectedCursor: { type: "number" },
+        boardId: { type: "string" },
+      },
+      required: ["cardId", "newTitle"],
+    },
+  },
+  {
+    name: "edit_rename_property",
+    requiresCapability: "edit",
+    description:
+      "Rename a property on a card (records PropertyRenamed). Propagation invariant: propagates across ALL cards, collections, SCR wireframes, MAPs, and GWTs in the EMD ONLY IF oldName belongs to a single EVT lineage/component AND newName has 0 existing occurrences anywhere in the EMD; otherwise renames only on cardId with propagated=false and returns the reason.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cardId: { type: "string" },
+        oldName: { type: "string" },
+        newName: { type: "string" },
+        expectedCursor: { type: "number" },
+        boardId: { type: "string" },
+      },
+      required: ["cardId", "oldName", "newName"],
     },
   },
   {
@@ -1038,6 +1090,7 @@ const CURSOR_WAIT_TOOLS = new Set([
   "list_cards",
   "list_joins",
   "get_property_flow",
+  "search_board",
   "analyze_board",
   "list_events",
   "export_ast",
@@ -1237,6 +1290,18 @@ async function handleToolCall(name, args, bridge) {
     if (name === "list_cards") return textResult(listCards(content, p));
     if (name === "list_joins") return textResult(listJoins(content));
     if (name === "get_property_flow") return textResult(getPropertyFlow(content, p));
+    if (name === "search_board") {
+      try {
+        const events = eventsFromBoardFile(p.filePath, content);
+        if (events && events.length) {
+          const st = builder.projectEvents(events);
+          const limit = Number.isFinite(Number(p.limit)) && Number(p.limit) > 0 ? Number(p.limit) : 200;
+          const matches = builder.searchBoardState(st, p.query, limit);
+          return textResult({ query: String(p.query || "").trim(), count: matches.length, matches });
+        }
+      } catch (_) {}
+      return textResult(searchBoard(content, p));
+    }
     if (name === "list_events" || name === "export_events") {
       const events = eventsFromBoardFile(p.filePath, content);
       if (name === "export_events") {
