@@ -33,6 +33,10 @@ const { compileHtml, emdToEvents, renderEventsBoardHtml } = require(
 const builder = require(path.join(repoRoot, "diagram", "builder.js"));
 const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
 const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
+const exportModelPath = path.join(repoRoot, "modules", "export", "model.js");
+const exportExportersPath = path.join(repoRoot, "modules", "export", "exporters.js");
+const exportModel = fs.existsSync(exportModelPath) ? require(exportModelPath) : null;
+const exportExporters = fs.existsSync(exportExportersPath) ? require(exportExportersPath) : null;
 const hasEditOnDisk = fs.existsSync(path.join(repoRoot, "modules", "edit", "module.json"));
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -274,6 +278,21 @@ const TOOLS = [
         filePath: { type: "string" },
         download: { type: "boolean", description: "When connected to live board, trigger browser file download (default false)." },
       },
+    },
+  },
+  {
+    name: "export_pptx",
+    description:
+      "Export an Event Model Diagram to an editable DrawingML .pptx presentation for Google Slides (copy/paste into Google Drawings / Docs as native editable shapes, groups, tables, gears, and connectors — zero rasterization). Supports offline .emd.html / .emd.md via filePath or live/local boards via boardId. Returns { ok, outputPath, bytes, widthPx, heightPx }.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Optional .emd.html or .emd.md path for offline export." },
+        boardId: { type: "string", description: "Optional live/local board ID when exporting from a connected session." },
+        outputPath: { type: "string", description: "Required destination .pptx file path." },
+        waitForCursor: { type: "number", description: "Optional cursor barrier before exporting from a live board." },
+      },
+      required: ["outputPath"],
     },
   },
   {
@@ -1095,6 +1114,7 @@ const CURSOR_WAIT_TOOLS = new Set([
   "list_events",
   "export_ast",
   "export_events",
+  "export_pptx",
 ]);
 
 async function waitForBoardCursor(bridge, boardId, targetCursor, timeoutMs = 2000) {
@@ -1114,7 +1134,11 @@ async function handleToolCall(name, args, bridge) {
   const p = args && typeof args === "object" ? args : {};
   const boardId = typeof p.boardId === "string" && p.boardId.trim() ? p.boardId.trim() : null;
   const hasFile =
-    typeof p.filePath === "string" && p.filePath.trim().length > 0 && name !== "save_board" && name !== "open_board";
+    typeof p.filePath === "string" &&
+    p.filePath.trim().length > 0 &&
+    name !== "save_board" &&
+    name !== "open_board" &&
+    name !== "export_pptx";
   const wsClients = bridge && typeof bridge.listClients === "function" ? bridge.listClients() : [];
   const targetLocal =
     localBoards.hasSession(boardId) || (!boardId && wsClients.length === 0 && Boolean(localBoards.getSession(null)));
@@ -1247,6 +1271,43 @@ async function handleToolCall(name, args, bridge) {
       eventCount: events.length,
       viewerUrl: viewerUrlForPayload(events),
       bytes: Buffer.byteLength(html, "utf8"),
+    });
+  }
+
+  if (name === "export_pptx") {
+    if (!exportModel || !exportExporters) {
+      throw new Error("Export module (modules/export/{model,exporters}.js) is not available.");
+    }
+    const outPath = String(p.outputPath || "").trim();
+    if (!outPath) throw new Error("outputPath is required.");
+    const absOut = path.resolve(outPath);
+    let events;
+    if (typeof p.filePath === "string" && p.filePath.trim()) {
+      const absIn = path.resolve(p.filePath.trim());
+      const content = readBoardFile(absIn);
+      events = eventsFromBoardFile(absIn, content);
+    } else if (targetLocal) {
+      const session = localBoards.getSession(boardId);
+      const exported = localBoards.dispatch(session.boardId, "export_events", {});
+      events = exported && Array.isArray(exported.events) ? exported.events : [];
+    } else {
+      if (p.waitForCursor != null) {
+        await waitForBoardCursor(bridge, boardId, p.waitForCursor);
+      }
+      const exported = await bridge.call("export_events", {}, 8000, boardId);
+      events = exported && Array.isArray(exported.events) ? exported.events : [];
+    }
+    const state = builder.projectEvents(events || []);
+    const model = exportModel.extractModel(state);
+    const { bytes, widthPx, heightPx } = exportExporters.toPptxWithMeta(model);
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, bytes);
+    return textResult({
+      ok: true,
+      outputPath: absOut,
+      bytes: bytes.length,
+      widthPx,
+      heightPx,
     });
   }
 

@@ -1271,6 +1271,30 @@ test("MCP search_board, edit_rename_event, and edit_rename_property with uniquen
     await callTool("save_board", { boardId, filePath: outHtml });
     const offSearch = await callTool("search_board", { filePath: outHtml, query: "Task Added" });
     assert.ok(offSearch.json.count >= 1, "offline search_board must find renamed EVT");
+
+    // 6. Export live board & offline .emd.html / .emd.md to .pptx for Google Slides/Drawings
+    const livePptx = path.join(tmpDir, "live.pptx");
+    const liveExp = await callTool("export_pptx", { boardId, outputPath: livePptx });
+    assert.equal(liveExp.json.ok, true);
+    assert.equal(liveExp.json.outputPath, livePptx);
+    assert.ok(liveExp.json.bytes > 2000 && liveExp.json.widthPx >= 640 && liveExp.json.heightPx >= 360);
+    const liveBuf = fs.readFileSync(livePptx);
+    assert.equal(liveBuf[0], 0x50);
+    assert.equal(liveBuf[1], 0x4b);
+    assert.ok(liveBuf.toString("utf8").includes("ppt/slides/slide1.xml"));
+
+    const htmlPptx = path.join(tmpDir, "from-html.pptx");
+    const htmlExp = await callTool("export_pptx", { filePath: outHtml, outputPath: htmlPptx });
+    assert.equal(htmlExp.json.ok, true);
+    assert.ok(fs.readFileSync(htmlPptx).toString("utf8").includes("Task Added"));
+
+    const mdPptx = path.join(tmpDir, "unconf.pptx");
+    const mdExp = await callTool("export_pptx", {
+      filePath: path.join(repoRoot, "projects/unconference-organizer/EMD.md"),
+      outputPath: mdPptx,
+    });
+    assert.equal(mdExp.json.ok, true);
+    assert.ok(mdExp.json.bytes > 10000);
     assert.ok(c2.json.evtId);
   } finally {
     await client.close();
