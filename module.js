@@ -1226,6 +1226,28 @@
           events: all.slice(0, Math.max(0, Math.min(cur, all.length))),
         };
       }
+      case "export_pptx": {
+        if (!window.emdExportModel || !window.emdExporters || typeof window.emdExporters.toPptxWithMeta !== "function") {
+          throw new Error("Export module is not enabled or loaded on this board.");
+        }
+        const edit = window.emdEdit;
+        const modelInput =
+          window.emdBuilder && edit && edit.session && edit.canUsePureEvents && edit.canUsePureEvents()
+            ? projectCurrentState(edit)
+            : document.querySelector(".emd") || document.getElementById("emd");
+        const model = window.emdExportModel.extractModel(modelInput);
+        const { bytes, widthPx, heightPx } = window.emdExporters.toPptxWithMeta(model);
+        let binStr = "";
+        for (let i = 0; i < bytes.length; i++) {
+          binStr += String.fromCharCode(bytes[i]);
+        }
+        return {
+          pptxBase64: btoa(binStr),
+          bytes: bytes.length,
+          widthPx,
+          heightPx,
+        };
+      }
       case "list_events": {
         const edit = window.emdEdit;
         const head = edit && typeof edit.currentHead === "function" ? edit.currentHead() : null;

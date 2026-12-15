@@ -1295,8 +1295,101 @@ test("MCP search_board, edit_rename_event, and edit_rename_property with uniquen
     });
     assert.equal(mdExp.json.ok, true);
     assert.ok(mdExp.json.bytes > 10000);
+
+    // Offline .events.json export
+    const evPath = path.join(tmpDir, "events.json");
+    const expEvs = await callTool("export_events", { boardId });
+    fs.writeFileSync(evPath, JSON.stringify(expEvs.json.events), "utf8");
+    const jsonPptx = path.join(tmpDir, "from-events.pptx");
+    const jsonExp = await callTool("export_pptx", { filePath: evPath, outputPath: jsonPptx });
+    assert.equal(jsonExp.json.ok, true);
+    assert.ok(fs.readFileSync(jsonPptx).toString("utf8").includes("ppt/slides/slide1.xml"));
+    assert.ok(!fs.readFileSync(jsonPptx).toString("utf8").includes("<a:tbl"));
+
+    // Confirm export_pptx is listed in tools/list with outputPath/filePath/boardId/waitForCursor
+    const toolsRes = await client.request("tools/list", {});
+    const pptxTool = toolsRes.result.tools.find((t) => t.name === "export_pptx");
+    assert.ok(pptxTool, "export_pptx must be registered in tools/list");
+    for (const k of ["outputPath", "filePath", "boardId", "waitForCursor"]) {
+      assert.ok(pptxTool.inputSchema.properties[k], `export_pptx schema missing ${k}`);
+    }
     assert.ok(c2.json.evtId);
   } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP export_pptx decodes pptxBase64 from live WS board", async () => {
+  const wsPort = 15200 + Math.floor(Math.random() * 500);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-live-pptx-"));
+  const outPptx = path.join(tmpDir, "live-ws.pptx");
+  const client = startMcpClient({ EMD_MCP_NO_BRIDGE: "0", EMD_MCP_PORT: String(wsPort) });
+  let ws;
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for WS bind")), 5000);
+      client.proc.stderr.on("data", (chunk) => {
+        if (String(chunk).includes(`:${wsPort}`)) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "pptx-ws-test", version: "1.0.0" },
+    });
+    client.notify("notifications/initialized", {});
+
+    ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        title: "Rust WASM Mock",
+        capabilities: { edit: true, analyzer: true, ai: false, export: true },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    const dummyPayload = Buffer.from("PK\x03\x04pptx-from-rust-wasm");
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.method === "export_pptx") {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              pptxBase64: dummyPayload.toString("base64"),
+              bytes: dummyPayload.length,
+              widthPx: 1440,
+              heightPx: 720,
+            },
+          })
+        );
+      }
+    });
+
+    const callRes = await client.request("tools/call", {
+      name: "export_pptx",
+      arguments: { outputPath: outPptx },
+    });
+    assert.ok(!callRes.result.isError, callRes.result.content[0].text);
+    const parsed = JSON.parse(callRes.result.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.outputPath, outPptx);
+    assert.equal(parsed.bytes, dummyPayload.length);
+    assert.equal(parsed.widthPx, 1440);
+    assert.equal(parsed.heightPx, 720);
+    assert.deepEqual(fs.readFileSync(outPptx), dummyPayload);
+  } finally {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

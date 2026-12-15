@@ -3,6 +3,7 @@
  * EMD MCP Server (JSON-RPC 2.0 over stdio + local WS bridge for live boards).
  * Strictly writes ONLY JSON-RPC messages to stdout; all diagnostics go to stderr.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -283,11 +284,11 @@ const TOOLS = [
   {
     name: "export_pptx",
     description:
-      "Export an Event Model Diagram to an editable DrawingML .pptx presentation for Google Slides (copy/paste into Google Drawings / Docs as native editable shapes, groups, tables, gears, and connectors — zero rasterization). Supports offline .emd.html / .emd.md via filePath or live/local boards via boardId. Returns { ok, outputPath, bytes, widthPx, heightPx }.",
+      "Export an Event Model Diagram to an editable DrawingML .pptx presentation for Google Slides (copy/paste into Google Drawings / Docs as native editable shapes, groups, tables, gears, and connectors — zero rasterization). Supports offline .emd.html, .emd.md, or .events.json via filePath, local boards, or live connected WS boards via boardId. Returns { ok, outputPath, bytes, widthPx, heightPx }.",
     inputSchema: {
       type: "object",
       properties: {
-        filePath: { type: "string", description: "Optional .emd.html or .emd.md path for offline export." },
+        filePath: { type: "string", description: "Optional .emd.html, .emd.md, or .events.json path for offline export." },
         boardId: { type: "string", description: "Optional live/local board ID when exporting from a connected session." },
         outputPath: { type: "string", description: "Required destination .pptx file path." },
         waitForCursor: { type: "number", description: "Optional cursor barrier before exporting from a live board." },
@@ -955,15 +956,84 @@ function visibleTools(bridge) {
   }).map(({ requiresCapability: _req, ...pub }) => pub);
 }
 
+function eventsFromParsedJson(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.events)) return parsed.events;
+  if (parsed && Array.isArray(parsed.heads)) {
+    const activeId = parsed.activeHeadId || parsed.active_head_id || "main";
+    const head = parsed.heads.find((h) => h && h.id === activeId) || parsed.heads[0];
+    if (head && Array.isArray(head.log)) {
+      const cur = Number.isFinite(Number(head.cursor)) ? Number(head.cursor) : head.log.length;
+      return head.log.slice(0, Math.max(0, cur)).map((e) => (e && e.event ? e.event : e));
+    }
+    if (head && Array.isArray(head.events)) return head.events;
+  }
+  return null;
+}
+
+function resolveRustPptxBin() {
+  const candidates = [
+    process.env.EMD_EXPORT_PPTX_BIN,
+    path.join(repoRoot, "rust", "target", "release", "emd-export-pptx"),
+    path.join(repoRoot, "rust", "target", "debug", "emd-export-pptx"),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+function exportPptxViaRustOrJs(events, absOut) {
+  const bin = resolveRustPptxBin();
+  if (bin) {
+    const stdout = execFileSync(bin, ["--output", absOut], {
+      input: JSON.stringify(events || []),
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const parsed = JSON.parse(String(stdout || "{}").trim());
+    return {
+      ok: true,
+      outputPath: parsed.outputPath || absOut,
+      bytes: Number(parsed.bytes) || fs.statSync(absOut).size,
+      widthPx: Number(parsed.widthPx) || 640,
+      heightPx: Number(parsed.heightPx) || 360,
+    };
+  }
+  if (!exportModel || !exportExporters) {
+    throw new Error("Neither emd-export-pptx Rust binary nor modules/export is available.");
+  }
+  const state = builder.projectEvents(events || []);
+  const model = exportModel.extractModel(state);
+  const { bytes, widthPx, heightPx } = exportExporters.toPptxWithMeta(model);
+  fs.mkdirSync(path.dirname(absOut), { recursive: true });
+  fs.writeFileSync(absOut, bytes);
+  return {
+    ok: true,
+    outputPath: absOut,
+    bytes: bytes.length,
+    widthPx,
+    heightPx,
+  };
+}
+
 function eventsFromBoardFile(filePath, content) {
-  if (String(filePath).toLowerCase().endsWith(".md")) {
+  const lower = String(filePath).toLowerCase();
+  if (lower.endsWith(".md")) {
     return emdToEvents(content);
+  }
+  if (lower.endsWith(".json")) {
+    const parsed = JSON.parse(content);
+    const evs = eventsFromParsedJson(parsed);
+    if (Array.isArray(evs)) return evs;
+    throw new Error(`Unsupported events JSON structure in ${filePath}`);
   }
   const m = content.match(/<script[^>]*id=["']emd-events["'][^>]*>([\s\S]*?)<\/script>/i);
   if (m) {
     try {
       const parsed = JSON.parse(m[1].trim());
-      if (Array.isArray(parsed) && parsed.length) return parsed;
+      const evs = eventsFromParsedJson(parsed);
+      if (Array.isArray(evs) && evs.length) return evs;
     } catch (_) {}
   }
   return emdToEvents(getAst(content));
@@ -1275,40 +1345,49 @@ async function handleToolCall(name, args, bridge) {
   }
 
   if (name === "export_pptx") {
-    if (!exportModel || !exportExporters) {
-      throw new Error("Export module (modules/export/{model,exporters}.js) is not available.");
-    }
     const outPath = String(p.outputPath || "").trim();
     if (!outPath) throw new Error("outputPath is required.");
     const absOut = path.resolve(outPath);
-    let events;
+
     if (typeof p.filePath === "string" && p.filePath.trim()) {
       const absIn = path.resolve(p.filePath.trim());
       const content = readBoardFile(absIn);
-      events = eventsFromBoardFile(absIn, content);
-    } else if (targetLocal) {
+      const events = eventsFromBoardFile(absIn, content);
+      return textResult(exportPptxViaRustOrJs(events, absOut));
+    }
+
+    if (targetLocal) {
       const session = localBoards.getSession(boardId);
       const exported = localBoards.dispatch(session.boardId, "export_events", {});
-      events = exported && Array.isArray(exported.events) ? exported.events : [];
-    } else {
-      if (p.waitForCursor != null) {
-        await waitForBoardCursor(bridge, boardId, p.waitForCursor);
-      }
-      const exported = await bridge.call("export_events", {}, 8000, boardId);
-      events = exported && Array.isArray(exported.events) ? exported.events : [];
+      const events = exported && Array.isArray(exported.events) ? exported.events : [];
+      return textResult(exportPptxViaRustOrJs(events, absOut));
     }
-    const state = builder.projectEvents(events || []);
-    const model = exportModel.extractModel(state);
-    const { bytes, widthPx, heightPx } = exportExporters.toPptxWithMeta(model);
-    fs.mkdirSync(path.dirname(absOut), { recursive: true });
-    fs.writeFileSync(absOut, bytes);
-    return textResult({
-      ok: true,
-      outputPath: absOut,
-      bytes: bytes.length,
-      widthPx,
-      heightPx,
-    });
+
+    if (p.waitForCursor != null) {
+      await waitForBoardCursor(bridge, boardId, p.waitForCursor);
+    }
+    try {
+      const res = await bridge.call("export_pptx", {}, 15000, boardId);
+      if (res && typeof res.pptxBase64 === "string" && res.pptxBase64.length) {
+        const buf = Buffer.from(res.pptxBase64, "base64");
+        fs.mkdirSync(path.dirname(absOut), { recursive: true });
+        fs.writeFileSync(absOut, buf);
+        return textResult({
+          ok: true,
+          outputPath: absOut,
+          bytes: buf.length,
+          widthPx: Number(res.widthPx) || 640,
+          heightPx: Number(res.heightPx) || 360,
+        });
+      }
+    } catch (err) {
+      if (!/unknown mcp method/i.test(String(err && err.message ? err.message : err))) {
+        throw err;
+      }
+    }
+    const exported = await bridge.call("export_events", {}, 8000, boardId);
+    const events = exported && Array.isArray(exported.events) ? exported.events : [];
+    return textResult(exportPptxViaRustOrJs(events, absOut));
   }
 
   if (name === "compile_emd") {
