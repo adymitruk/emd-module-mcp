@@ -18,8 +18,11 @@ Model Context Protocol (MCP) server and live browser bridge for Event Model Diag
 Run one command on the machine where Hermes is installed:
 
 ```bash
-# Works from anywhere (no git clone or npm account needed):
-npx -y github:adymitruk/emd-module-mcp hermes
+# Works from anywhere (no git clone, no npm account, uses Node or Hermes's bundled Node):
+curl -fsSL https://eventmodeling.ai/hermes.sh | bash
+
+# Direct GitHub mirror:
+curl -fsSL https://raw.githubusercontent.com/adymitruk/emd-module-mcp/main/hermes.sh | bash
 
 # Or directly from a local checkout:
 node /abs/path/to/event-model-diagram-maker/modules/mcp/server.mjs hermes

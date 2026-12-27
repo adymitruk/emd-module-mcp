@@ -632,7 +632,7 @@ export function createHermesRelay({
     // 2. Zero-config default: invoke local Hermes CLI directly
     if (!localHermes && !cliRunner) {
       throw new Error(
-        "Local Hermes was not found on this machine. Install Hermes Agent first, then run `npx -y github:adymitruk/emd-module-mcp hermes`."
+        "Local Hermes was not found on this machine. Install Hermes Agent first, then run `curl -fsSL https://eventmodeling.ai/hermes.sh | bash`."
       );
     }
 
