@@ -32,18 +32,23 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
+const vendorRoot = path.join(__dirname, "vendor");
+const assetPath = (...parts) => {
+  const inRepo = path.join(repoRoot, ...parts);
+  return fs.existsSync(inRepo) ? inRepo : path.join(vendorRoot, ...parts);
+};
 const require = createRequire(import.meta.url);
 const { compileHtml, emdToEvents, renderEventsBoardHtml } = require(
-  path.join(repoRoot, "diagram", "compile.js")
+  assetPath("diagram", "compile.js")
 );
-const builder = require(path.join(repoRoot, "diagram", "builder.js"));
-const analyzerCorePath = path.join(repoRoot, "modules", "analyzer", "core.js");
+const builder = require(assetPath("diagram", "builder.js"));
+const analyzerCorePath = assetPath("modules", "analyzer", "core.js");
 const analyzerCore = fs.existsSync(analyzerCorePath) ? require(analyzerCorePath) : null;
-const exportModelPath = path.join(repoRoot, "modules", "export", "model.js");
-const exportExportersPath = path.join(repoRoot, "modules", "export", "exporters.js");
+const exportModelPath = assetPath("modules", "export", "model.js");
+const exportExportersPath = assetPath("modules", "export", "exporters.js");
 const exportModel = fs.existsSync(exportModelPath) ? require(exportModelPath) : null;
 const exportExporters = fs.existsSync(exportExportersPath) ? require(exportExportersPath) : null;
-const hasEditOnDisk = fs.existsSync(path.join(repoRoot, "modules", "edit", "module.json"));
+const hasEditOnDisk = fs.existsSync(assetPath("modules", "edit", "module.json"));
 
 const PROTOCOL_VERSION = "2024-11-05";
 
