@@ -13,7 +13,33 @@ Model Context Protocol (MCP) server and live browser bridge for Event Model Diag
 - **Offline board inspection** — pass `filePath` to report tools (`get_ast`, `get_board_html`, `list_workflows`, `list_slices`, `list_users`, `list_services`, `list_cards`, `list_joins`, `get_property_flow`, `export_ast`, `analyze_board`) to inspect any `.emd` or `.emd.html` file on disk without opening a browser.
 - **Live browser / Rust desktop bridge** — when enabled in Settings (**Modules → MCP Bridge**), HTML (`module.js`) or Rust (`emd-desktop`) connects to `ws://127.0.0.1:4789/ws` so Hermes, Antigravity, or other MCP clients drive the live board while you watch.
 
-## Incorporate Hermes (Local Machine)
+## One-Command Local Hermes Bridge (Easiest)
+
+Run one command on the machine where Hermes is installed:
+
+```bash
+# Works from anywhere (no git clone or npm account needed):
+npx -y github:adymitruk/emd-module-mcp hermes
+
+# Or directly from a local checkout:
+node /abs/path/to/event-model-diagram-maker/modules/mcp/server.mjs hermes
+```
+
+This automatically:
+1. Installs and enables the portable **Agent Plugins v1** `eventmodeling` plugin in `~/.hermes/plugins/eventmodeling/` (`plugin.json` + `mcp.json` → `http://127.0.0.1:4789/mcp` + `skills/event-modeling/SKILL.md`).
+2. Starts the local loopback bridge (`ws://127.0.0.1:4789/ws`, `POST /mcp`, and OpenAI-compatible `POST /v1/chat/completions` relay to local Hermes — **no `~/.hermes/.env` or CORS edits needed**).
+3. Open **`https://eventmodeling.ai`** and click **AI → Connect Hermes** (auto-connects when the bridge is running) and start typing prompts like *"Add workflows for my bike rental"*.
+
+### Export as a Portable Agent Plugin (Hermes / OpenClaw / Codex)
+
+This package ships valid Agent Plugins v1.0.0 files (`plugin.json`, `mcp.json`, `skills/event-modeling/SKILL.md`). To export a standalone portable plugin directory:
+
+```bash
+node modules/mcp/scripts/vendor-sync.mjs
+node modules/mcp/server.mjs plugin-export ./eventmodeling-plugin
+```
+
+## Incorporate Hermes (Manual stdio Config)
 
 1. Configure `~/.hermes/.env` to expose the local API server for the `ai` chat module:
 

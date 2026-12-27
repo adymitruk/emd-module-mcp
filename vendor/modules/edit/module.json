@@ -1,0 +1,16 @@
+{
+  "id": "edit",
+  "name": "Edit",
+  "description": "Edit the board: slices, joins, and event-sourced history.",
+  "main": "module.js",
+  "dependencies": [],
+  "help": {
+    "summary": "Interactive Event Model editor with event-sourced undo/history and live board mutations.",
+    "details": [
+      "Toggle Edit mode from the top toolbar to add workflows (WFL), slices (COM, RMO, NAV, or 2-slice PRO), actors (UBA lanes), and services (SVC lanes).",
+      "Automatically maintains Event Modeling rules (e.g. adding a COM slice creates its paired EVT, and adding a PRO creates its paired TODO RMO + PRO + COM + EVT unit).",
+      "Click cards to edit titles, lane assignment, properties, collections, and screen wireframes; use the link button to connect EVTs, RMOs, ERRs, and SCRs or attach MAP notes.",
+      "Includes the History scrubber with event-sourced forking and selectable branch heads."
+    ]
+  }
+}

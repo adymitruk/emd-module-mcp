@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "eventmodeling",
+  "version": "1.2.0",
+  "description": "Control live Event Modeling diagrams on eventmodeling.ai and local EMD boards via MCP with Event Sourcing 3NF rules.",
+  "author": {
+    "name": "Adam Dymitruk",
+    "url": "https://eventmodeling.ai"
+  },
+  "homepage": "https://eventmodeling.ai",
+  "repository": "https://github.com/adymitruk/emd-module-mcp",
+  "license": "MIT",
+  "keywords": [
+    "event-modeling",
+    "event-sourcing",
+    "diagram",
+    "mcp",
+    "architecture"
+  ]
+}

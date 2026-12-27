@@ -73,6 +73,7 @@ export function createWsBridge({
   allowOrigins = [],
   onCapabilitiesChange,
   onHttpRequest,
+  getHealthExtras,
 } = {}) {
   const clients = new Set();
   const pending = new Map();
@@ -82,11 +83,20 @@ export function createWsBridge({
   let selectedBoardId = null;
   let lastCapsKey = "";
 
+  function originMatches(reqOrigin, allowed) {
+    if (!reqOrigin || !allowed) return false;
+    if (reqOrigin === allowed) return true;
+    // Allow any loopback port when bare http://localhost or http://127.0.0.1 is whitelisted
+    if (allowed === "http://localhost" && /^http:\/\/localhost(:\d+)?$/.test(reqOrigin)) return true;
+    if (allowed === "http://127.0.0.1" && /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(reqOrigin)) return true;
+    return false;
+  }
+
   function corsHeaders(req) {
     const reqOrigin = req && req.headers ? req.headers.origin : "";
     let allowOrigin = "*";
     if (allowOrigins.length > 0) {
-      if (reqOrigin && allowOrigins.includes(reqOrigin)) {
+      if (reqOrigin && allowOrigins.some((a) => originMatches(reqOrigin, a))) {
         allowOrigin = reqOrigin;
       } else {
         allowOrigin = allowOrigins[0];
@@ -96,8 +106,9 @@ export function createWsBridge({
     }
     return {
       "Access-Control-Allow-Origin": allowOrigin,
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Emd-Token, Mcp-Session-Id",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, X-Emd-Token, X-Emd-Session-Id, X-Hermes-Session-Id, Mcp-Session-Id",
       "Access-Control-Allow-Private-Network": "true",
     };
   }
@@ -106,7 +117,7 @@ export function createWsBridge({
     if (!allowOrigins.length) return true;
     const reqOrigin = req && req.headers ? req.headers.origin : "";
     if (!reqOrigin) return true;
-    return allowOrigins.includes(reqOrigin);
+    return allowOrigins.some((a) => originMatches(reqOrigin, a));
   }
 
   function tokenValid(req) {
@@ -187,16 +198,26 @@ export function createWsBridge({
       return;
     }
     if (req.url && req.url.split("?")[0] === "/health") {
-      res.writeHead(200, { ...headers, "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          project: project || undefined,
-          clients: clients.size,
-          selectedBoardId: activeClient()?.boardId || null,
-          boards: [...clients].map((c) => ({ boardId: c.boardId, ...c.meta })),
-        })
-      );
+      const writeHealth = (extras) => {
+        res.writeHead(200, { ...headers, "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            project: project || undefined,
+            clients: clients.size,
+            selectedBoardId: activeClient()?.boardId || null,
+            boards: [...clients].map((c) => ({ boardId: c.boardId, ...c.meta })),
+            ...(extras && typeof extras === "object" ? extras : {}),
+          })
+        );
+      };
+      if (typeof getHealthExtras === "function") {
+        Promise.resolve(getHealthExtras())
+          .then(writeHealth)
+          .catch(() => writeHealth(null));
+      } else {
+        writeHealth(null);
+      }
       return;
     }
     if (typeof onHttpRequest === "function") {

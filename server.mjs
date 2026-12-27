@@ -24,6 +24,11 @@ import {
 } from "./board-parser.mjs";
 import { createWsBridge } from "./ws-bridge.mjs";
 import { createLocalBoardRegistry, viewerUrlForPayload } from "./local-board.mjs";
+import {
+  createHermesRelay,
+  exportPortablePlugin,
+  installHermesPlugin,
+} from "./hermes-bridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -1102,7 +1107,7 @@ async function readResource(uri, bridge) {
     return { contents: [{ uri, mimeType: "text/markdown", text: EMD_MCP_SKILL }] };
   }
   if (uri === "emd://rules/event-modeling") {
-    const instrPath = path.join(repoRoot, "event-modeling-instructions.md");
+    const instrPath = assetPath("event-modeling-instructions.md");
     const txt = fs.existsSync(instrPath)
       ? fs.readFileSync(instrPath, "utf8")
       : "# Event Modeling Rules\n- COM always produces EVT.\n- PRO is a locked 2-slice unit (TODO RMO -> PRO -> COM -> EVT) and the only way data crosses SVCs.\n- Every value must have an upstream source or SCR user input.";
@@ -1482,10 +1487,24 @@ async function handleToolCall(name, args, bridge) {
 }
 
 function parseCliFlags(argv) {
+  let subcommand = null;
+  const positional = [];
+  const rest = [];
+  if (argv.length > 0 && !argv[0].startsWith("-")) {
+    subcommand = argv[0];
+    rest.push(...argv.slice(1));
+  } else {
+    rest.push(...argv);
+  }
   const out = {
+    subcommand,
+    positional,
     port: null,
     httpMode: process.env.EMD_MCP_HTTP === "1",
     noBridge: process.env.EMD_MCP_NO_BRIDGE === "1",
+    noInstall: false,
+    installOnly: false,
+    help: false,
     project: process.env.EMD_PROJECT || "",
     token: process.env.EMD_MCP_TOKEN || "",
     allowOrigins: (process.env.EMD_MCP_ALLOW_ORIGINS || "")
@@ -1493,27 +1512,67 @@ function parseCliFlags(argv) {
       .map((s) => s.trim())
       .filter(Boolean),
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--port" && argv[i + 1]) {
-      out.port = Number(argv[++i]);
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--help" || arg === "-h") {
+      out.help = true;
+    } else if (arg === "--port" && rest[i + 1]) {
+      out.port = Number(rest[++i]);
     } else if (arg === "--http") {
       out.httpMode = true;
     } else if (arg === "--no-bridge") {
       out.noBridge = true;
-    } else if (arg === "--project" && argv[i + 1]) {
-      out.project = String(argv[++i]);
-    } else if (arg === "--token" && argv[i + 1]) {
-      out.token = String(argv[++i]);
-    } else if (arg === "--allow-origin" && argv[i + 1]) {
-      argv[++i]
+    } else if (arg === "--no-install") {
+      out.noInstall = true;
+    } else if (arg === "--install-only") {
+      out.installOnly = true;
+    } else if (arg === "--project" && rest[i + 1]) {
+      out.project = String(rest[++i]);
+    } else if (arg === "--token" && rest[i + 1]) {
+      out.token = String(rest[++i]);
+    } else if (arg === "--allow-origin" && rest[i + 1]) {
+      rest[++i]
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
         .forEach((o) => out.allowOrigins.push(o));
+    } else if (!arg.startsWith("-")) {
+      out.positional.push(arg);
+    }
+  }
+  if (out.subcommand === "hermes") {
+    out.httpMode = true;
+    if (!out.allowOrigins.length) {
+      out.allowOrigins = [
+        "https://eventmodeling.ai",
+        "https://eventmodeling.org",
+        "http://127.0.0.1",
+        "http://localhost",
+      ];
     }
   }
   return out;
+}
+
+function printCliHelp() {
+  console.log(`emd-mcp — Event Modeling Diagram MCP server, live canvas bridge & Hermes connector
+
+Usage:
+  emd-mcp hermes [options]            Install/enable the Hermes plugin & start the live bridge
+                                      for https://eventmodeling.ai (default port 4789)
+  emd-mcp plugin-export <dir>         Export a portable Agent Plugins v1 directory
+  emd-mcp [options]                   Run as a stdio MCP server (+ local WS/HTTP bridge)
+
+Options:
+  --port <n>                          Bind explicit port (default 4789)
+  --http                              Run foreground HTTP/WS server without stdio MCP
+  --token <secret>                    Require Bearer token / ?token=<secret>
+  --allow-origin <origins>            Comma-separated allowed browser origins
+  --no-install                        (hermes) Start bridge without modifying ~/.hermes/plugins
+  --install-only                      (hermes) Install & validate plugin, then exit
+  --no-bridge                         Disable HTTP/WS bridge (stdio offline mode only)
+  -h, --help                          Show this help
+`);
 }
 
 function sessionsDirPath() {
@@ -1545,10 +1604,30 @@ function pruneDeadSessions(dir) {
 
 async function main() {
   const cli = parseCliFlags(process.argv.slice(2));
+  if (cli.help || cli.subcommand === "help") {
+    printCliHelp();
+    return;
+  }
+  if (cli.subcommand === "plugin-export") {
+    const dest = cli.positional[0] || path.resolve(process.cwd(), "eventmodeling-plugin");
+    const res = exportPortablePlugin({ pkgRoot: __dirname, destDir: dest });
+    console.log(`[emd-mcp] exported portable Agent Plugins v1 package to ${res.destDir}`);
+    return;
+  }
   const envPortSet = Number.isFinite(Number(process.env.EMD_MCP_PORT)) && String(process.env.EMD_MCP_PORT || "").trim() !== "";
   const explicitPort = Number.isFinite(cli.port) ? cli.port : envPortSet ? Number(process.env.EMD_MCP_PORT) : null;
   const port = explicitPort != null ? explicitPort : 4789;
-  const allowPortFallback = explicitPort == null;
+  const allowPortFallback = explicitPort == null && cli.subcommand !== "hermes";
+
+  if (cli.subcommand === "hermes" && cli.installOnly) {
+    const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+    const installRes = installHermesPlugin({ pkgRoot: __dirname, mcpUrl, token: cli.token });
+    console.log(`[emd-mcp] installed Hermes plugin at ${installRes.pluginDir} -> ${mcpUrl}`);
+    if (installRes.enabled) console.log(`[emd-mcp] enabled 'eventmodeling' plugin in Hermes`);
+    if (installRes.validated) console.log(`[emd-mcp] validated plugin with Hermes`);
+    if (installRes.configOverrideWarning) console.warn(`[emd-mcp] ${installRes.configOverrideWarning}`);
+    return;
+  }
 
   let initialized = false;
   const onCapabilitiesChange = () => {
@@ -1633,8 +1712,68 @@ async function main() {
     }
   }
 
+  let hermesRelay = null;
+
+  function readJsonBody(req, maxBytes = 10_000_000) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (c) => {
+        total += c.length;
+        if (total > maxBytes) {
+          reject(new Error("Request body too large"));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (_) {
+          reject(new Error("Invalid JSON"));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
   function handleHttpRequest(req, res, { headers, tokenValid }) {
     const pathname = (req.url || "/").split("?")[0];
+
+    // OpenAI-compatible Hermes chat relay on the same loopback bridge (zero CORS/PNA setup!)
+    if (pathname === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { ...headers, "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          data: [{ id: "hermes-agent", object: "model", owned_by: "hermes-local-bridge" }],
+        })
+      );
+      return;
+    }
+
+    if ((pathname === "/v1/chat/completions" || pathname === "/chat") && req.method === "POST") {
+      if (!tokenValid()) {
+        res.writeHead(403, { ...headers, "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid or missing pairing token" }));
+        return;
+      }
+      readJsonBody(req)
+        .then(async (body) => {
+          const payload = await hermesRelay.handleChatCompletion(body, req.headers || {});
+          res.writeHead(200, { ...headers, "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        })
+        .catch((err) => {
+          const msg = err && err.message ? err.message : String(err);
+          const code = msg === "Invalid JSON" ? 400 : 502;
+          res.writeHead(code, { ...headers, "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: msg } }));
+        });
+      return;
+    }
+
     if (pathname !== "/mcp") {
       res.writeHead(404, headers);
       res.end();
@@ -1645,7 +1784,18 @@ async function main() {
       res.end(JSON.stringify({ error: "Invalid or missing pairing token" }));
       return;
     }
+    if (req.method === "DELETE") {
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
     if (req.method === "GET") {
+      const accept = String((req.headers && req.headers.accept) || "").toLowerCase();
+      if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
+        res.writeHead(405, { ...headers, Allow: "POST, DELETE, OPTIONS" });
+        res.end();
+        return;
+      }
       res.writeHead(200, { ...headers, "content-type": "application/json" });
       res.end(
         JSON.stringify({
@@ -1658,30 +1808,25 @@ async function main() {
       return;
     }
     if (req.method !== "POST") {
-      res.writeHead(405, headers);
+      res.writeHead(405, { ...headers, Allow: "GET, POST, DELETE, OPTIONS" });
       res.end();
       return;
     }
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", async () => {
-      let msg;
-      try {
-        msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch (_) {
+    readJsonBody(req)
+      .then(async (msg) => {
+        const reply = await handleRpcMessage(msg);
+        if (!reply) {
+          res.writeHead(202, headers);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { ...headers, "content-type": "application/json" });
+        res.end(JSON.stringify(reply));
+      })
+      .catch(() => {
         res.writeHead(400, { ...headers, "content-type": "application/json" });
         res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Invalid JSON" } }));
-        return;
-      }
-      const reply = await handleRpcMessage(msg);
-      if (!reply) {
-        res.writeHead(202, headers);
-        res.end();
-        return;
-      }
-      res.writeHead(200, { ...headers, "content-type": "application/json" });
-      res.end(JSON.stringify(reply));
-    });
+      });
   }
 
   const bridge = cli.noBridge
@@ -1700,7 +1845,15 @@ async function main() {
         allowOrigins: cli.allowOrigins,
         onCapabilitiesChange,
         onHttpRequest: handleHttpRequest,
+        getHealthExtras: async () => ({
+          chatUrl: true,
+          hermes: hermesRelay ? await hermesRelay.status() : null,
+        }),
       });
+
+  hermesRelay = createHermesRelay({
+    getBoardContext: () => ({ connectedBoards: bridge.listClients() }),
+  });
 
   let sessionFile = null;
   function cleanupSession() {
@@ -1739,8 +1892,40 @@ async function main() {
       console.error(
         `[emd-mcp] listening on ${wsUrl} and ${httpMcpUrl}${info.fellBack ? " (fallback free port)" : ""}`
       );
+      if (cli.subcommand === "hermes") {
+        if (!cli.noInstall) {
+          const installRes = installHermesPlugin({
+            pkgRoot: __dirname,
+            mcpUrl: httpMcpUrl,
+            token: cli.token,
+          });
+          console.error(`[emd-mcp] Hermes plugin synced -> ${installRes.pluginDir}`);
+          if (installRes.enabled) {
+            console.error(`[emd-mcp] Hermes plugin 'eventmodeling' enabled${installRes.validated ? " & validated" : ""}.`);
+          } else if (!installRes.hermesFound) {
+            console.error(
+              `[emd-mcp] Local Hermes CLI was not detected automatically (plugin files written to ${installRes.pluginDir}).`
+            );
+          } else if (installRes.enableOutput) {
+            console.error(`[emd-mcp] hermes plugins enable: ${installRes.enableOutput}`);
+          }
+          if (installRes.configOverrideWarning) {
+            console.error(`[emd-mcp] ${installRes.configOverrideWarning}`);
+          }
+        }
+        const tokParam = cli.token ? `&mcpToken=${encodeURIComponent(cli.token)}` : "";
+        console.error("");
+        console.error("  Event Modeling <-> Local Hermes bridge is READY!");
+        console.error(`  1. Open https://eventmodeling.ai  (click AI -> Connect Hermes)`);
+        console.error(`     Or direct link: https://eventmodeling.ai/?mcp=${encodeURIComponent(wsUrl)}${tokParam}`);
+        console.error(`  2. Chat right inside eventmodeling.ai (or in Hermes) to edit live.`);
+        console.error("");
+      }
     } catch (err) {
       console.error(`[emd-mcp] bridge failed to bind port ${port}: ${err.message}`);
+      if (cli.subcommand === "hermes") {
+        process.exit(1);
+      }
     }
   }
 

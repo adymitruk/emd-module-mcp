@@ -1,14 +1,48 @@
 {
   "name": "emd-mcp",
-  "version": "1.0.0",
-  "description": "MCP stdio server and browser WebSocket bridge for Event Model Diagrams",
+  "version": "1.2.0",
+  "description": "MCP server, live browser WebSocket bridge, and one-command Hermes bridge for Event Model Diagrams (eventmodeling.ai)",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://eventmodeling.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adymitruk/emd-module-mcp.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "main": "server.mjs",
   "bin": {
-    "emd-mcp": "server.mjs"
+    "emd-mcp": "./server.mjs"
   },
+  "files": [
+    "server.mjs",
+    "ws-bridge.mjs",
+    "hermes-bridge.mjs",
+    "board-parser.mjs",
+    "local-board.mjs",
+    "module.js",
+    "module.json",
+    "plugin.json",
+    "mcp.json",
+    "skills/",
+    "vendor/",
+    "readme.md"
+  ],
   "scripts": {
+    "prepack": "node scripts/vendor-sync.mjs",
+    "vendor": "node scripts/vendor-sync.mjs",
     "start": "node server.mjs",
+    "hermes": "node server.mjs hermes",
     "test": "node --test test.mjs"
-  }
+  },
+  "keywords": [
+    "event-modeling",
+    "event-sourcing",
+    "mcp",
+    "hermes",
+    "agent-plugins",
+    "diagram"
+  ]
 }

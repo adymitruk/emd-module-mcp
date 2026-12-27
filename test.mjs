@@ -11,6 +11,13 @@ import { fileURLToPath } from "node:url";
 
 import { createWsBridge } from "./ws-bridge.mjs";
 import {
+  createHermesRelay,
+  deriveSessionName,
+  exportPortablePlugin,
+  installHermesPlugin,
+  parseHermesStreamJsonOutput,
+} from "./hermes-bridge.mjs";
+import {
   getAst,
   getBoardHtml,
   listWorkflows,
@@ -1392,5 +1399,161 @@ test("MCP export_pptx decodes pptxBase64 from live WS board", async () => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Hermes portable Agent Plugin installer, exporter, and stream-json parser", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "emd-hermes-plugin-"));
+  try {
+    const fakeHermesHome = path.join(tmpDir, "hermes-home");
+    const installed = installHermesPlugin({
+      pkgRoot: __dirname,
+      hermesHome: fakeHermesHome,
+      mcpUrl: "http://127.0.0.1:4789/mcp",
+      token: "pair-secret",
+      localHermes: null,
+      runEnable: false,
+    });
+
+    const pluginJson = JSON.parse(fs.readFileSync(path.join(installed.pluginDir, "plugin.json"), "utf8"));
+    assert.equal(pluginJson.$schema, "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json");
+    assert.equal(pluginJson.name, "eventmodeling");
+
+    const mcpJson = JSON.parse(fs.readFileSync(path.join(installed.pluginDir, "mcp.json"), "utf8"));
+    assert.deepEqual(Object.keys(mcpJson).sort(), ["$schema", "mcpServers"]);
+    assert.equal(mcpJson.$schema, "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json");
+    assert.equal(mcpJson.mcpServers.emd.type, "streamable-http");
+    assert.equal(mcpJson.mcpServers.emd.url, "http://127.0.0.1:4789/mcp");
+    assert.equal(mcpJson.mcpServers.emd.headers.Authorization, "Bearer pair-secret");
+
+    const skillMd = fs.readFileSync(
+      path.join(installed.pluginDir, "skills", "event-modeling", "SKILL.md"),
+      "utf8"
+    );
+    assert.match(skillMd, /^---\nname: event-modeling\n/);
+
+    // Standalone portable export
+    const exportDir = path.join(tmpDir, "exported");
+    exportPortablePlugin({ pkgRoot: __dirname, destDir: exportDir });
+    assert.ok(fs.existsSync(path.join(exportDir, "plugin.json")));
+    assert.ok(fs.existsSync(path.join(exportDir, "mcp.json")));
+    assert.ok(fs.existsSync(path.join(exportDir, "server.mjs")));
+    assert.ok(fs.existsSync(path.join(exportDir, "skills", "event-modeling", "SKILL.md")));
+
+    // Stream-json parser & deterministic session names
+    const parsed = parseHermesStreamJsonOutput(
+      [
+        JSON.stringify({ type: "tool_call", name: "mcp__emd__edit_add_workflow", session_id: "sess-1" }),
+        JSON.stringify({ type: "final", content: "Added bike rental workflows.", session_id: "sess-1" }),
+      ].join("\n")
+    );
+    assert.equal(parsed.content, "Added bike rental workflows.");
+    assert.equal(parsed.sessionId, "sess-1");
+    assert.deepEqual(parsed.toolCalls, ["mcp__emd__edit_add_workflow"]);
+
+    const s1 = deriveSessionName([{ role: "user", content: "add workflows for bike rental" }]);
+    const s2 = deriveSessionName([
+      { role: "user", content: "add workflows for bike rental" },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "add admin setup slices" },
+    ]);
+    assert.equal(s1, s2);
+
+    // Relay with mocked CLI runner
+    let seenPrompt = "";
+    const relay = createHermesRelay({
+      hermesHome: fakeHermesHome,
+      getBoardContext: () => ({ connectedBoards: [{ boardId: "board-1", title: "Bike Rental" }] }),
+      cliRunner: async ({ prompt, sessionName }) => {
+        seenPrompt = prompt;
+        return { content: "Workflows created!", sessionId: sessionName, toolCalls: ["mcp__emd__edit_add_workflow"] };
+      },
+    });
+    const completion = await relay.handleChatCompletion({
+      model: "hermes-agent",
+      messages: [{ role: "user", content: "add workflows for my bike rental" }],
+    });
+    assert.match(seenPrompt, /Bike Rental/);
+    assert.match(seenPrompt, /add workflows for my bike rental/);
+    assert.equal(completion.choices[0].message.content, "Workflows created!");
+    assert.equal(completion.emd_bridge.mode, "cli");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP bridge serves Streamable HTTP /mcp, /health hermes status, /v1/models, and /v1/chat/completions", async () => {
+  const proc = spawn(
+    process.execPath,
+    [serverPath, "hermes", "--no-install", "--port", "0"],
+    {
+      env: { ...process.env, EMD_HERMES_BIN: process.execPath },
+      stdio: ["pipe", "pipe", "pipe"],
+    }
+  );
+  let stderrBuf = "";
+  const listenPort = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for bridge start: ${stderrBuf}`)), 5000);
+    proc.stderr.on("data", (c) => {
+      stderrBuf += c.toString("utf8");
+      const m = stderrBuf.match(/ws:\/\/127\.0\.0\.1:(\d+)\/ws/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    });
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Bridge exited early (${code}): ${stderrBuf}`));
+    });
+  });
+
+  try {
+    // 1. /health includes PNA header + hermes status for https://eventmodeling.ai
+    const healthRes = await fetch(`http://127.0.0.1:${listenPort}/health`, {
+      headers: { Origin: "https://eventmodeling.ai" },
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get("access-control-allow-origin"), "https://eventmodeling.ai");
+    assert.equal(healthRes.headers.get("access-control-allow-private-network"), "true");
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.chatUrl, true);
+    assert.equal(typeof health.hermes.available, "boolean");
+
+    // 2. /v1/models lists hermes-agent
+    const modelsRes = await fetch(`http://127.0.0.1:${listenPort}/v1/models`, {
+      headers: { Origin: "http://127.0.0.1:8123" },
+    });
+    assert.equal(modelsRes.status, 200);
+    const models = await modelsRes.json();
+    assert.equal(models.data[0].id, "hermes-agent");
+
+    // 3. Streamable HTTP /mcp: initialize + GET SSE probe returns 405 + DELETE returns 204
+    const initRes = await fetch(`http://127.0.0.1:${listenPort}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const initJson = await initRes.json();
+    assert.equal(initJson.result.serverInfo.name, "emd-mcp");
+
+    const sseRes = await fetch(`http://127.0.0.1:${listenPort}/mcp`, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+    });
+    assert.equal(sseRes.status, 405);
+
+    const delRes = await fetch(`http://127.0.0.1:${listenPort}/mcp`, { method: "DELETE" });
+    assert.equal(delRes.status, 204);
+  } finally {
+    proc.kill("SIGTERM");
+    await new Promise((resolve) => proc.once("exit", resolve));
   }
 });
